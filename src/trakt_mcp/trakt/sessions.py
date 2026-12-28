@@ -12,6 +12,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from trakt_mcp.storage import Store, TraktTokens
 from trakt_mcp.trakt.errors import TraktAuthError
@@ -29,7 +30,8 @@ class ReconnectRequiredError(TraktAuthError):
     def __init__(self) -> None:
         super().__init__(
             "The Trakt connection has expired. Ask the user to reconnect the Trakt "
-            "connector in their AI app's settings."
+            "connector in their AI app's settings, or on a local install to run "
+            "`trakt-mcp login` on the server."
         )
 
 
@@ -60,8 +62,13 @@ class TraktSessions:
             try:
                 fresh = await self._oauth.refresh(tokens.refresh_token)
             except TraktAuthError:
+                # A login in another process may have replaced the tokens meanwhile.
+                await self._store.delete_trakt_tokens(subject, tokens.refresh_token)
+                newer = await self._store.get_trakt_tokens(subject)
+                if newer:
+                    return newer.access_token
                 logger.warning("Trakt refresh token rejected for %s; reconnect required", subject)
-                await self.disconnect(subject)
+                await self._store.revoke_subject(subject)
                 raise ReconnectRequiredError from None
             await self.save(subject, fresh)
             return fresh.access_token
@@ -77,7 +84,19 @@ class TraktSessions:
             token = await self.access_token(subject, force_refresh=True)
             return await fn(token)
 
-    async def disconnect(self, subject: str) -> None:
-        """Forget the user's Trakt tokens and every MCP token issued to them."""
-        await self._store.delete_trakt_tokens(subject)
-        await self._store.revoke_subject(subject)
+    async def close(self) -> None:
+        """Let a running refresh save its tokens (the old ones are used up) and
+        prevent new ones."""
+        for lock in list(self._locks.values()):
+            await lock.acquire()
+
+
+def trakt_slug(settings: Any) -> str:
+    """The user's Trakt slug (as in trakt.tv/users/<slug>), which we use as the subject.
+
+    Only the slug is matched against the allowlist - not the display name.
+    """
+    slug = str(settings["user"]["ids"]["slug"]).strip().lower()
+    if not slug:
+        raise ValueError("Trakt user has no slug")
+    return slug

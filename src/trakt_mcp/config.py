@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from pydantic import Field, HttpUrl, SecretStr, field_validator
+from pydantic import Field, HttpUrl, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 #: Redirect URIs accepted during dynamic client registration when the operator
@@ -54,7 +54,7 @@ class Settings(BaseSettings):
 
     # --- Access control ----------------------------------------------------
     allowed_trakt_users: Annotated[list[str], NoDecode] = Field(
-        min_length=1,
+        default_factory=list,
         description="Trakt user slugs (as in the profile URL trakt.tv/users/<slug>) allowed "
         "to sign in. Everyone else is rejected.",
     )
@@ -71,7 +71,14 @@ class Settings(BaseSettings):
     )
 
     # --- HTTP server -------------------------------------------------------
-    public_url: HttpUrl = Field(description="External base URL, e.g. https://m1.example.com")
+    public_url: HttpUrl = Field(
+        default=HttpUrl("http://localhost"),
+        description="External base URL, e.g. https://m1.example.com",
+    )
+    local_socket: Path | None = Field(
+        default=None,
+        description="Serve a single account on this Unix socket, without web sign-in.",
+    )
     host: str = Field(default="127.0.0.1", description="Bind address; the image sets 0.0.0.0.")
     port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = "INFO"
@@ -106,6 +113,11 @@ class Settings(BaseSettings):
     def _parse_csv(cls, value: object) -> object:
         return _split_csv(value)
 
+    @field_validator("local_socket", mode="before")
+    @classmethod
+    def _empty_is_unset(cls, value: object) -> object:
+        return value or None
+
     @field_validator("allowed_trakt_users")
     @classmethod
     def _normalise_users(cls, value: list[str]) -> list[str]:
@@ -119,6 +131,15 @@ class Settings(BaseSettings):
         if value.path not in (None, "", "/"):
             raise ValueError("public_url must not contain a path")
         return value
+
+    @model_validator(mode="after")
+    def _require_access_control(self) -> Settings:
+        if self.local_socket is None:
+            if not self.allowed_trakt_users:
+                raise ValueError("ALLOWED_TRAKT_USERS is required")
+            if "public_url" not in self.model_fields_set:
+                raise ValueError("PUBLIC_URL is required")
+        return self
 
     @property
     def base_url(self) -> str:

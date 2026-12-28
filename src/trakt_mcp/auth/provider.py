@@ -63,7 +63,7 @@ from trakt_mcp.config import Settings, redirect_uri_allowed
 from trakt_mcp.storage import Grant, Store, hash_token
 from trakt_mcp.trakt.errors import TraktError
 from trakt_mcp.trakt.http import DevicePollStatus, TokenResponse, TraktApi, TraktOAuth
-from trakt_mcp.trakt.sessions import TraktSessions
+from trakt_mcp.trakt.sessions import TraktSessions, trakt_slug
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +372,7 @@ class TraktAuthProvider(
             settings = await self._trakt_api.request(
                 "GET", "/users/settings", access_token=token.access_token
             )
-            subject = _trakt_slug(settings)
+            subject = trakt_slug(settings)
         except (TraktError, KeyError, TypeError, ValueError):
             logger.exception("Could not read the Trakt account after sign-in")
             return _back_to_client(
@@ -648,17 +648,6 @@ class TraktAuthProvider(
             scope=" ".join(scopes),
             refresh_token=refresh,
         )
-
-
-def _trakt_slug(settings: Any) -> str:
-    """The user's Trakt slug (as in trakt.tv/users/<slug>), which we use as the subject.
-
-    Only the slug is matched against the allowlist - not the display name.
-    """
-    slug = str(settings["user"]["ids"]["slug"]).strip().lower()
-    if not slug:
-        raise ValueError("Trakt user has no slug")
-    return slug
 
 
 def _back_to_client(params: AuthorizationParams, **query: str | None) -> Response:

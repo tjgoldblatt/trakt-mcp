@@ -23,6 +23,7 @@ from trakt_mcp.trakt.errors import (
     TraktRateLimitError,
     TraktUnavailableError,
 )
+from trakt_mcp.trakt.gate import RateGate
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ _TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 
 # Trakt-specific status codes, see "Status Codes" in the API docs.
 _HTTP_ACCOUNT_LIMIT = 420
+MAX_PAGE_SIZE = 250
 _HTTP_RATE_LIMIT = 429
 _HTTP_SERVER_ERROR = 500
 
@@ -101,8 +103,10 @@ class TraktOAuth:
         client_id: str,
         client_secret: str | None,
         redirect_uri: str,
+        gate: RateGate,
     ) -> None:
         self._http = http
+        self._gate = gate
         self._auth_url = auth_url.rstrip("/")
         self._client_id = client_id
         self._client_secret = client_secret
@@ -111,6 +115,7 @@ class TraktOAuth:
         self._redirect_uri = redirect_uri
 
     async def device_code(self) -> DeviceCode:
+        await self._gate.check()
         try:
             response = await self._http.post(
                 f"{self._auth_url}/oauth/device/code", json={"client_id": self._client_id}
@@ -119,6 +124,8 @@ class TraktOAuth:
             raise TraktUnavailableError("Could not reach Trakt to sign in.") from exc
         if response.status_code != httpx.codes.OK:
             logger.warning("Trakt device code endpoint returned HTTP %s", response.status_code)
+            if response.status_code == _HTTP_RATE_LIMIT:
+                raise await _rate_limited(response, self._gate)
             _raise_for_status(response)
             raise TraktError("Trakt did not issue a device code.")
         data = response.json()
@@ -167,17 +174,53 @@ class TraktOAuth:
         body = {"client_id": self._client_id, "redirect_uri": self._redirect_uri, **fields}
         if self._client_secret:
             body["client_secret"] = self._client_secret
+        await self._gate.check()
         try:
             response = await self._http.post(f"{self._auth_url}/oauth/token", json=body)
         except httpx.HTTPError as exc:
             raise TraktUnavailableError("Could not reach Trakt to sign in.") from exc
         if response.status_code >= _HTTP_SERVER_ERROR:
             raise TraktUnavailableError("Trakt sign-in is temporarily unavailable.")
+        if response.status_code == _HTTP_RATE_LIMIT:
+            raise await _rate_limited(response, self._gate)
         if response.status_code != httpx.codes.OK:
-            # 400/401 with an OAuth error: the code or refresh token is no longer valid.
             logger.warning("Trakt token endpoint returned HTTP %s", response.status_code)
-            raise TraktAuthError("Trakt rejected the sign-in.", status=response.status_code)
+            # Only this error means the refresh token is dead. Callers forget the
+            # sign-in on TraktAuthError, so nothing else may raise it.
+            if _oauth_error(response) == "invalid_grant":
+                raise TraktAuthError("Trakt rejected the sign-in.", status=response.status_code)
+            raise TraktError("Trakt refused to renew the sign-in.", status=response.status_code)
         return _token_response(response)
+
+
+def _oauth_error(response: httpx.Response) -> str | None:
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return str(body.get("error")) if isinstance(body, dict) else None
+
+
+async def _rate_limited(response: httpx.Response, gate: RateGate) -> TraktRateLimitError:
+    header = response.headers.get("Retry-After", "")
+    wait = await gate.pause(int(header) if header.isdigit() else None)
+    logger.warning(
+        "Trakt HTTP 429 on %s %s: Retry-After=%s X-Ratelimit=%s cf-ray=%s; pausing %d s",
+        response.request.method,
+        response.url.path,
+        header or "none",
+        response.headers.get("X-Ratelimit", "none"),
+        response.headers.get("cf-ray", "none"),
+        wait,
+    )
+    return TraktRateLimitError("Trakt rate limit reached.", retry_after=wait)
+
+
+@dataclass(frozen=True, slots=True)
+class Page[T]:
+    items: list[T]
+    page_count: int
+    total: int
 
 
 def _token_response(response: httpx.Response) -> TokenResponse:
@@ -196,8 +239,11 @@ def _token_response(response: httpx.Response) -> TokenResponse:
 class TraktApi:
     """Authenticated JSON requests against ``api.trakt.tv``."""
 
-    def __init__(self, http: httpx.AsyncClient, *, api_url: str, client_id: str) -> None:
+    def __init__(
+        self, http: httpx.AsyncClient, *, api_url: str, client_id: str, gate: RateGate
+    ) -> None:
         self._http = http
+        self._gate = gate
         self._api_url = api_url.rstrip("/")
         self._client_id = client_id
 
@@ -210,6 +256,27 @@ class TraktApi:
         params: dict[str, Any] | None = None,
         json: Any = None,
     ) -> Any:
+        response = await self._send(method, path, access_token, params, json)
+        if response.status_code == httpx.codes.NO_CONTENT or not response.content:
+            return None
+        return response.json()
+
+    async def page(self, path: str, page: int, *, access_token: str) -> Page[Any]:
+        """GET one page of a list, as large as Trakt allows."""
+        params = {"page": page, "limit": MAX_PAGE_SIZE}
+        response = await self._send("GET", path, access_token, params, None)
+        items = response.json()
+        if not isinstance(items, list):
+            raise TraktError("Trakt returned a response in an unexpected format.")
+        return Page(
+            items,
+            page_count=int(response.headers.get("X-Pagination-Page-Count", 1)),
+            total=int(response.headers.get("X-Pagination-Item-Count", len(items))),
+        )
+
+    async def _send(
+        self, method: str, path: str, access_token: str, params: dict[str, Any] | None, json: Any
+    ) -> httpx.Response:
         if not path.startswith("/"):
             raise ValueError("path must start with '/'")
         headers = {
@@ -218,16 +285,30 @@ class TraktApi:
             "trakt-api-key": self._client_id,
             "Authorization": f"Bearer {access_token}",
         }
+        await self._gate.enter(method)
         try:
             response = await self._http.request(
                 method, f"{self._api_url}{path}", params=params, json=json, headers=headers
             )
         except httpx.HTTPError as exc:
-            raise TraktUnavailableError("Could not reach Trakt. Try again shortly.") from exc
+            raise _unavailable(method) from exc
+        if response.status_code == _HTTP_RATE_LIMIT:
+            raise await _rate_limited(response, self._gate)
+        if response.status_code >= _HTTP_SERVER_ERROR and method == "POST":
+            raise _unavailable(method, response.status_code)
         _raise_for_status(response)
-        if response.status_code == httpx.codes.NO_CONTENT or not response.content:
-            return None
-        return response.json()
+        self._gate.succeeded()
+        return response
+
+
+def _unavailable(method: str, status: int | None = None) -> TraktUnavailableError:
+    if method != "POST":
+        return TraktUnavailableError("Could not reach Trakt. Try again shortly.", status=status)
+    return TraktUnavailableError(
+        "Trakt did not confirm this change; it may have been saved anyway. Read the current "
+        "state before trying again, because repeating it can create duplicates.",
+        status=status,
+    )
 
 
 def _raise_for_status(response: httpx.Response) -> None:
@@ -243,12 +324,6 @@ def _raise_for_status(response: httpx.Response) -> None:
         raise TraktNotFoundError("Not found on Trakt.", status=status)
     if status == _HTTP_ACCOUNT_LIMIT:
         raise TraktLimitError("The Trakt account limit for this list is reached.", status=status)
-    if status == _HTTP_RATE_LIMIT:
-        retry_after = response.headers.get("Retry-After", "")
-        raise TraktRateLimitError(
-            "Trakt rate limit reached.",
-            retry_after=int(retry_after) if retry_after.isdigit() else None,
-        )
     if status >= _HTTP_SERVER_ERROR:
         raise TraktUnavailableError("Trakt is temporarily unavailable.", status=status)
     raise TraktError(f"Trakt rejected the request (HTTP {status}).", status=status)

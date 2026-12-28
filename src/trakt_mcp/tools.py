@@ -11,33 +11,46 @@ import functools
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import AwareDatetime, BaseModel, Field, PositiveInt
 
+from trakt_mcp.library import Library, SyncState
 from trakt_mcp.models import (
+    EpisodeRef,
     EpisodeSelector,
     History,
     HistoryChange,
+    HistoryEntry,
     HistoryRemoval,
+    ListAddition,
     ListChange,
+    ListItems,
+    MediaItem,
     MediaRef,
     MediaType,
+    PersonalList,
+    PersonalLists,
     PlaybackProgress,
     PlaybackRemoval,
+    Privacy,
     SearchResult,
     SeasonSelector,
     ShowProgress,
     UpNext,
+    WatchedCheck,
     WatchedItems,
+    WatchedTitleEntry,
+    WatchedTitles,
     Watchlist,
     WatchStats,
 )
+from trakt_mcp.storage import Play, PlayFilter, Store
 from trakt_mcp.trakt.errors import (
     TraktAuthError,
     TraktError,
@@ -45,14 +58,15 @@ from trakt_mcp.trakt.errors import (
     TraktNotFoundError,
     TraktRateLimitError,
 )
-from trakt_mcp.trakt.service import TraktService
+from trakt_mcp.trakt.service import TraktService, trakt_datetime
 
 logger = logging.getLogger(__name__)
 
 MAX_ITEMS_PER_CALL = 20
+MAX_LIST_ITEMS_PER_CALL = 100
 
 SERVER_INSTRUCTIONS = """\
-Manage the user's Trakt account: watchlist, watch progress and statistics.
+Manage the user's Trakt account: watchlist, personal lists, watch history and progress.
 
 - To add or remove something, first call `search` and use the `trakt_id` of the
   matching result. If several results could match (remakes, same title in
@@ -63,22 +77,34 @@ Manage the user's Trakt account: watchlist, watch progress and statistics.
 - "Continue watching" in players and apps is Trakt's paused playback
   (`get_playback`). A finished movie or episode can linger there after an old,
   aborted viewing; `remove_playback` clears it without touching the history.
+- To recommend something, learn the user's taste from `get_watched_titles` and combine
+  `get_recommendations` with your own ideas. Check your own ideas with
+  `check_watched`; never recommend a watched title as new. The user rarely rates
+  anything, so do not reason from Trakt ratings.
+- To refresh a list, find it with `get_lists` and change its items. Do not create a
+  second list with the same name: other apps show lists by ID.
 - Answer the user in their own language; titles may be returned in English.
 """
 
 
-ServiceFor = Callable[[str], TraktService]
+@dataclass(frozen=True, slots=True)
+class Account:
+    """What the tools need to act for one signed-in user."""
+
+    subject: str
+    service: TraktService
+    library: Library
+    store: Store
 
 
-def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa: PLR0915 - a flat list of tool declarations
-    """Register all tools on ``server``; ``service_for(subject)`` builds the Trakt service."""
+CurrentAccount = Callable[[], Awaitable[Account]]
 
-    def current_service() -> TraktService:
-        token = get_access_token()
-        if token is None or not token.subject:
-            # The bearer middleware guarantees a token; this is defence in depth.
-            raise ToolError("Not signed in. Reconnect the Trakt connector.")
-        return service_for(token.subject)
+
+def register_tools(server: MCPServer, current: CurrentAccount) -> None:  # noqa: PLR0915 - a flat list of tool declarations
+    """Register all tools on ``server``; ``current()`` is the account of this request."""
+
+    async def current_service() -> TraktService:
+        return (await current()).service
 
     def trakt_errors[**P, R](fn: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
         @functools.wraps(fn)
@@ -89,7 +115,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
             try:
                 return await fn(*args, **kwargs)
             except TraktError as exc:
-                raise ToolError(await _describe(exc, current_service)) from exc
+                raise ToolError(await _describe(exc, fn.__name__, current_service)) from exc
 
         return wrapper
 
@@ -104,7 +130,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
         limit: Annotated[int, Field(ge=1, le=10)] = 5,
     ) -> SearchResult:
         """Find movies or shows on Trakt by title. Returns Trakt IDs for the other tools."""
-        return await current_service().search(query, type, year, limit)
+        return await (await current_service()).search(query, type, year, limit)
 
     @server.tool(title="Get watchlist", annotations=read_only)
     @trakt_errors
@@ -113,7 +139,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
     ) -> Watchlist:
         """List the user's watchlist, newest first, with its size and the account's limit."""
-        return await current_service().watchlist(type, limit)
+        return await (await current_service()).watchlist(type, limit)
 
     @server.tool(
         title="Add to watchlist",
@@ -126,7 +152,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
         items: Annotated[list[MediaRef], Field(min_length=1, max_length=MAX_ITEMS_PER_CALL)],
     ) -> ListChange:
         """Add movies or shows (by Trakt ID from `search`) to the user's watchlist."""
-        return await current_service().add_to_watchlist(items)
+        return await (await current_service()).add_to_watchlist(items)
 
     @server.tool(
         title="Remove from watchlist",
@@ -139,7 +165,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
         items: Annotated[list[MediaRef], Field(min_length=1, max_length=MAX_ITEMS_PER_CALL)],
     ) -> ListChange:
         """Remove movies or shows (by Trakt ID) from the user's watchlist."""
-        return await current_service().remove_from_watchlist(items)
+        return await (await current_service()).remove_from_watchlist(items)
 
     @server.tool(title="Show progress", annotations=read_only)
     @trakt_errors
@@ -148,20 +174,179 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
     ) -> ShowProgress:
         """How many episodes of a show the user has watched, how many are left, and the
         next episode to watch - overall and per season."""
-        return await current_service().show_progress(show_trakt_id)
+        return await (await current_service()).show_progress(show_trakt_id)
 
     @server.tool(title="Watch history", annotations=read_only)
     @trakt_errors
-    async def get_history(
+    async def get_history(  # noqa: PLR0917 - called by name over MCP
         type: Annotated[
             Literal["movies", "episodes"] | None,
             Field(description="Only movies or only episodes; default both."),
         ] = None,
-        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        title: Annotated[
+            str | None, Field(max_length=200, description="Part of the movie or show title.")
+        ] = None,
+        since: Annotated[AwareDatetime | None, Field(description="Watched at or after.")] = None,
+        until: Annotated[AwareDatetime | None, Field(description="Watched before.")] = None,
+        limit: Annotated[int, Field(ge=1, le=200)] = 10,
+        offset: Annotated[int, Field(ge=0)] = 0,
     ) -> History:
-        """What the user watched most recently (movies and episodes, newest first).
-        Use this for questions like "what did I watch last?"."""
-        return await current_service().history(type, limit)
+        """Every single viewing (movies and episodes), newest first, back to the first one.
+        For questions like "what did I watch last?" or "when did I see ...?"."""
+        account = await current()
+        state = await account.library.refresh()
+        only = PlayFilter(
+            type=type.removesuffix("s") if type else None,
+            title=title,
+            since=trakt_datetime(since) if since else None,
+            until=trakt_datetime(until) if until else None,
+        )
+        plays = await account.store.list_plays(account.subject, only, limit, offset)
+        return History(
+            items=[_history_entry(play) for play in plays],
+            total=await account.store.count_plays(account.subject, only),
+            synced_at=_synced_at(state),
+        )
+
+    @server.tool(title="Watched titles", annotations=read_only)
+    @trakt_errors
+    async def get_watched_titles(
+        type: Annotated[MediaType | None, Field(description="Only movies or only shows.")] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> WatchedTitles:
+        """Each movie or show the user has ever watched, once, most recently watched first.
+        Use it to learn their taste."""
+        account = await current()
+        state = await account.library.refresh()
+        titles = [
+            WatchedTitleEntry(
+                type=t.type,
+                title=t.title,
+                year=t.year,
+                trakt_id=t.trakt_id,
+                plays=t.plays,
+                last_watched_at=t.last_watched_at,
+            )
+            for t in await account.store.watched_titles(account.subject)
+            if type is None or t.type == type
+        ]
+        return WatchedTitles(
+            items=titles[offset : offset + limit], total=len(titles), synced_at=_synced_at(state)
+        )
+
+    @server.tool(title="Check if watched", annotations=read_only)
+    @trakt_errors
+    async def check_watched(
+        items: Annotated[list[MediaRef], Field(min_length=1, max_length=MAX_LIST_ITEMS_PER_CALL)],
+    ) -> WatchedCheck:
+        """Which of these movies or shows (by Trakt ID) the user has already watched."""
+        watched, not_watched = _split_watched(items, await _watched_ids(await current()))
+        return WatchedCheck(watched=watched, not_watched=not_watched)
+
+    @server.tool(title="Recommendations", annotations=read_only)
+    @trakt_errors
+    async def get_recommendations(
+        type: MediaType,
+        ignore_watchlisted: Annotated[
+            bool, Field(description="Leave out titles already on the watchlist.")
+        ] = False,
+        limit: Annotated[int, Field(ge=1, le=50)] = 20,
+    ) -> SearchResult:
+        """Movies or shows Trakt suggests from the user's history, never watched before."""
+        account = await current()
+        seen = await _watched_ids(account)
+        found = await account.service.recommendations(type, ignore_watchlisted=ignore_watchlisted)
+        _, unwatched = _split_watched(found, seen)
+        return SearchResult(results=unwatched[:limit])
+
+    @server.tool(title="Personal lists", annotations=read_only)
+    @trakt_errors
+    async def get_lists() -> PersonalLists:
+        """The user's own lists with their `list_id` (the watchlist is separate)."""
+        return await (await current_service()).lists()
+
+    @server.tool(title="List items", annotations=read_only)
+    @trakt_errors
+    async def get_list_items(
+        list_id: PositiveInt,
+        limit: Annotated[int, Field(ge=1, le=250)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> ListItems:
+        """The movies and shows on one of the user's lists."""
+        return await (await current_service()).list_items(list_id, limit, offset)
+
+    @server.tool(
+        title="Create list",
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True
+        ),
+    )
+    @trakt_errors
+    async def create_list(
+        name: Annotated[str, Field(min_length=1, max_length=100)],
+        description: Annotated[str, Field(max_length=1000)] = "",
+        privacy: Privacy = "private",
+    ) -> PersonalList:
+        """Create an empty list. Check `get_lists` first and reuse a list that fits."""
+        return await (await current_service()).create_list(name, description, privacy)
+
+    @server.tool(
+        title="Update list",
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+        ),
+    )
+    @trakt_errors
+    async def update_list(
+        list_id: PositiveInt,
+        name: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
+        description: Annotated[str | None, Field(max_length=1000)] = None,
+        privacy: Privacy | None = None,
+    ) -> PersonalList:
+        """Rename a list or change its description or privacy; omitted fields stay."""
+        fields = {"name": name, "description": description, "privacy": privacy}
+        changes = {key: value for key, value in fields.items() if value is not None}
+        if not changes:
+            raise ToolError("Pass a name, description or privacy to change.")
+        return await (await current_service()).update_list(list_id, changes)
+
+    @server.tool(
+        title="Add to list",
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+        ),
+    )
+    @trakt_errors
+    async def add_to_list(
+        list_id: PositiveInt,
+        items: Annotated[list[MediaRef], Field(min_length=1, max_length=MAX_LIST_ITEMS_PER_CALL)],
+        skip_watched: Annotated[
+            bool, Field(description="Leave out watched titles. True for recommendation lists.")
+        ],
+    ) -> ListAddition:
+        """Add movies or shows (by Trakt ID) to one of the user's lists."""
+        account = await current()
+        seen = await _watched_ids(account) if skip_watched else set()
+        skipped, wanted = _split_watched(items, seen)
+        if not wanted:
+            return ListAddition(changed=0, skipped_watched=skipped)
+        change = await account.service.add_to_list(list_id, wanted)
+        return ListAddition(**change.model_dump(), skipped_watched=skipped)
+
+    @server.tool(
+        title="Remove from list",
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
+        ),
+    )
+    @trakt_errors
+    async def remove_from_list(
+        list_id: PositiveInt,
+        items: Annotated[list[MediaRef], Field(min_length=1, max_length=MAX_LIST_ITEMS_PER_CALL)],
+    ) -> ListChange:
+        """Remove movies or shows (by Trakt ID) from one of the user's lists."""
+        return await (await current_service()).remove_from_list(list_id, items)
 
     @server.tool(title="Up next", annotations=read_only)
     @trakt_errors
@@ -171,7 +356,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
         """Shows the user is in the middle of (not finished or dropped), each with remaining
         episodes and the next episode to watch. Not a watch history - use `get_history`
         for what was watched recently."""
-        return await current_service().up_next(limit)
+        return await (await current_service()).up_next(limit)
 
     @server.tool(title="Continue watching", annotations=read_only)
     @trakt_errors
@@ -184,7 +369,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
     ) -> PlaybackProgress:
         """Paused, unfinished playbacks with their progress - what players and apps show as
         "Continue watching". Returns the `playback_id` needed by `remove_playback`."""
-        return await current_service().playback(type, limit)
+        return await (await current_service()).playback(type, limit)
 
     @server.tool(
         title="Remove from continue watching",
@@ -206,7 +391,7 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
         """Remove paused playbacks from "Continue watching" (e.g. a movie that was already
         watched elsewhere). Only the saved resume position is deleted; the watch history
         and watchlist stay unchanged. Confirm with the user first; it cannot be undone."""
-        return await current_service().remove_playback(playback_ids)
+        return await (await current_service()).remove_playback(playback_ids)
 
     @server.tool(
         title="Mark as watched",
@@ -255,7 +440,9 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
                 raise ToolError("Give watched_at with a timezone offset, e.g. +01:00.")
             if watched_at > datetime.now(UTC):
                 raise ToolError("watched_at lies in the future.")
-        return await current_service().mark_watched(items, watched_at)
+        account = await current()
+        with account.library.writing(old_plays=isinstance(watched_at, datetime)):
+            return await account.service.mark_watched(items, watched_at)
 
     @server.tool(
         title="Remove from watch history",
@@ -288,13 +475,46 @@ def register_tools(server: MCPServer, service_for: ServiceFor) -> None:  # noqa:
                 "A show was given both as a whole show and with seasons/episodes. Removing "
                 "the whole show deletes its entire history; pass only what should be removed."
             )
-        return await current_service().unmark_watched(items)
+        account = await current()
+        with account.library.writing(old_plays=True):
+            return await account.service.unmark_watched(items)
 
     @server.tool(title="Watch statistics", annotations=read_only)
     @trakt_errors
     async def get_stats() -> WatchStats:
         """Lifetime statistics: movies and episodes watched and total watch time."""
-        return await current_service().stats()
+        return await (await current_service()).stats()
+
+
+async def _watched_ids(account: Account) -> set[tuple[str, int]]:
+    await account.library.refresh()
+    return {(t.type, t.trakt_id) for t in await account.store.watched_titles(account.subject)}
+
+
+def _history_entry(play: Play) -> HistoryEntry:
+    episode = None
+    if play.season is not None and play.number is not None:
+        episode = EpisodeRef(season=play.season, number=play.number, title=play.episode_title)
+    return HistoryEntry(
+        watched_at=play.watched_at,
+        type=play.type,
+        title=play.title,
+        year=play.year,
+        trakt_id=play.trakt_id,
+        episode=episode,
+    )
+
+
+def _synced_at(state: SyncState) -> str:
+    return trakt_datetime(datetime.fromtimestamp(state.checked_at, UTC))
+
+
+def _split_watched[T: (MediaRef, MediaItem)](
+    items: list[T], seen: set[tuple[str, int]]
+) -> tuple[list[T], list[T]]:
+    """The watched and the unwatched ones of ``items``."""
+    watched = [item for item in items if (item.type, item.trakt_id) in seen]
+    return watched, [item for item in items if item not in watched]
 
 
 def _summarise(arguments: dict[str, Any]) -> str:
@@ -310,12 +530,16 @@ def _summarise(arguments: dict[str, Any]) -> str:
     return json.dumps({k: plain(v) for k, v in arguments.items()}, ensure_ascii=False)[:500]
 
 
-async def _describe(exc: TraktError, current_service: Callable[[], TraktService]) -> str:
+async def _describe(
+    exc: TraktError, tool: str, current_service: Callable[[], Awaitable[TraktService]]
+) -> str:
     """Turn a Trakt error into a message the assistant can act on."""
     if isinstance(exc, TraktLimitError):
+        if tool != "add_to_watchlist":
+            return "The Trakt account limit for lists is reached; nothing was changed."
         limit: Any = None
         try:
-            limit = await current_service().watchlist_limit()
+            limit = await (await current_service()).watchlist_limit()
         except TraktError:
             logger.debug("Could not fetch the watchlist limit", exc_info=True)
         size = f" of {limit} items" if limit else ""
@@ -327,7 +551,11 @@ async def _describe(exc: TraktError, current_service: Callable[[], TraktService]
         wait = f" Retry after {exc.retry_after} seconds." if exc.retry_after else ""
         return f"Trakt is rate limiting requests.{wait}"
     if isinstance(exc, TraktNotFoundError):
-        return "Trakt could not find that item. Use `search` to get a valid trakt_id."
+        return (
+            "Trakt could not find that list. Use `get_lists` to get a valid list_id."
+            if "list" in tool.split("_")
+            else "Trakt could not find that item. Use `search` to get a valid trakt_id."
+        )
     if isinstance(exc, TraktAuthError):
         return (
             str(exc)

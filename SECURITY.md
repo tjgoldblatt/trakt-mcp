@@ -29,10 +29,12 @@ paused playbacks can be changed) and their Trakt tokens.
 | Leaking secrets | No tokens or secrets in logs or error messages; access logging is off (query strings carry OAuth codes); config errors name the variable, not its value |
 | Transport downgrade, framing | HSTS, `X-Frame-Options: DENY`, `frame-ancestors 'none'`, restrictive CSP on every response |
 | Unnecessary token refreshes | Only HTTP 401 triggers a Trakt token refresh (Trakt refresh tokens are single use); 403 does not |
+| Unauthenticated access in local mode | Only with `LOCAL_SOCKET` set, and then only on a Unix socket (mode 0660), never on a TCP port. File permissions decide who may connect; whoever can has full access to the linked account |
 | Container breakout impact | Non-root user, no published port, read-only root FS, all capabilities dropped (see compose example) |
 
 ### Known limitations
 
+- The watch history is cached unencrypted in the same database as the Trakt tokens.
 - **Trakt tokens are stored as issued** (they must be usable). Anyone with read
   access to the data volume can act as you on Trakt until the tokens are revoked.
   Revoke them at <https://app.trakt.tv/settings/connected-apps> if the host is compromised.

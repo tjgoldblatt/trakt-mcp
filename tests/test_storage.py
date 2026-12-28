@@ -1,4 +1,8 @@
+import asyncio
+import sqlite3
 import stat
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -36,6 +40,13 @@ def grant(kind: str = "code", family: str = "fam", expires_at: int = 1_000_100) 
 def test_database_file_is_private(tmp_path: Path, store: Store) -> None:
     mode = stat.S_IMODE((tmp_path / "sub" / "db.sqlite3").stat().st_mode)
     assert mode == 0o600
+
+
+def test_a_new_data_directory_is_private(tmp_path: Path) -> None:
+    db = Store(tmp_path / "data" / "db.sqlite3")
+    db.open()
+    db.close()
+    assert stat.S_IMODE((tmp_path / "data").stat().st_mode) == 0o700
 
 
 async def test_unopened_store_raises(tmp_path: Path) -> None:
@@ -124,7 +135,7 @@ async def test_trakt_tokens_upsert_and_delete(store: Store) -> None:
     await store.save_trakt_tokens("alice", TraktTokens("a1", "r1", 5))
     await store.save_trakt_tokens("alice", TraktTokens("a2", "r2", 6))
     assert await store.get_trakt_tokens("alice") == TraktTokens("a2", "r2", 6)
-    await store.delete_trakt_tokens("alice")
+    await store.delete_trakt_tokens("alice", "r2")
     assert await store.get_trakt_tokens("alice") is None
 
 
@@ -222,3 +233,19 @@ async def test_failures_expire(store: Store, clock: Clock) -> None:
     assert await store.count_recent_failures(window=60) == 2
     clock.now += 61
     assert await store.count_recent_failures(window=60) == 0
+
+
+async def test_closing_waits_for_a_running_query(tmp_path: Path) -> None:
+    store = Store(tmp_path / "x.db")
+    store.open()
+    started = threading.Event()
+
+    def slow_query(connection: sqlite3.Connection) -> tuple[int]:
+        started.set()
+        time.sleep(0.05)
+        return connection.execute("SELECT 1").fetchone()  # type: ignore[no-any-return]
+
+    query = asyncio.create_task(store._run(slow_query))
+    await asyncio.to_thread(started.wait)
+    store.close()
+    assert await query == (1,)

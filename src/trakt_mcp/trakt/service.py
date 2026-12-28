@@ -9,6 +9,7 @@ defensively: unknown fields are ignored and missing optional fields become
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -16,18 +17,20 @@ from typing import Any, Literal
 
 from trakt_mcp.models import (
     EpisodeRef,
-    History,
     HistoryChange,
-    HistoryEntry,
     HistoryRemoval,
     ListChange,
+    ListItems,
     MediaItem,
     MediaRef,
     MediaSummary,
     MediaType,
+    PersonalList,
+    PersonalLists,
     PlaybackEntry,
     PlaybackProgress,
     PlaybackRemoval,
+    Privacy,
     SearchResult,
     SeasonProgress,
     ShowProgress,
@@ -38,18 +41,20 @@ from trakt_mcp.models import (
     WatchlistEntry,
     WatchStats,
 )
+from trakt_mcp.storage import Play
 from trakt_mcp.trakt.errors import (
     TraktError,
     TraktNotFoundError,
     TraktRateLimitError,
     TraktUnavailableError,
 )
-from trakt_mcp.trakt.http import TraktApi
+from trakt_mcp.trakt.http import Page, TraktApi
 from trakt_mcp.trakt.sessions import TraktSessions
 
 logger = logging.getLogger(__name__)
 
 OVERVIEW_MAX_CHARS = 200
+UNKNOWN_DATE = "1970-01-01"
 _PLURAL: dict[MediaType, str] = {"movie": "movies", "show": "shows"}
 # Characters Trakt's search engine treats specially; they are escaped so a
 # title like "Mission: Impossible" is searched literally.
@@ -74,6 +79,19 @@ class TraktService:
             return self._api.request(method, path, access_token=token, params=params, json=json)
 
         return await self._sessions.call(self._subject, send)
+
+    async def _page(self, path: str, page: int) -> Page[Any]:
+        def send(token: str) -> Awaitable[Page[Any]]:
+            return self._api.page(path, page, access_token=token)
+
+        return await self._sessions.call(self._subject, send)
+
+    async def _all(self, path: str) -> list[Any]:
+        first = await self._page(path, 1)
+        items = list(first.items)
+        for number in range(2, first.page_count + 1):
+            items += (await self._page(path, number)).items
+        return items
 
     # -- search -------------------------------------------------------------
 
@@ -103,7 +121,7 @@ class TraktService:
     async def watchlist(self, media_type: MediaType | None, limit: int) -> Watchlist:
         types: list[MediaType] = [media_type] if media_type else ["show", "movie"]
         responses = await asyncio.gather(
-            *(self._call("GET", f"/sync/watchlist/{_PLURAL[t]}/added/desc") for t in types),
+            *(self._all(f"/sync/watchlist/{_PLURAL[t]}/added/desc") for t in types),
             self._call("GET", "/users/settings"),
         )
         *lists, settings = responses
@@ -132,15 +150,21 @@ class TraktService:
         return _watchlist_limit(await self._call("GET", "/users/settings"))
 
     async def add_to_watchlist(self, items: list[MediaRef]) -> ListChange:
-        data = await self._call("POST", "/sync/watchlist", json=_media_body(items))
+        return await self._add("/sync/watchlist", items)
+
+    async def remove_from_watchlist(self, items: list[MediaRef]) -> ListChange:
+        return await self._remove("/sync/watchlist", items)
+
+    async def _add(self, path: str, items: list[MediaRef]) -> ListChange:
+        data = await self._call("POST", path, json=_media_body(items))
         return ListChange(
             changed=_count(data, "added"),
             already_present=_count(data, "existing"),
             not_found=_not_found(data),
         )
 
-    async def remove_from_watchlist(self, items: list[MediaRef]) -> ListChange:
-        data = await self._call("POST", "/sync/watchlist/remove", json=_media_body(items))
+    async def _remove(self, path: str, items: list[MediaRef]) -> ListChange:
+        data = await self._call("POST", f"{path}/remove", json=_media_body(items))
         return ListChange(changed=_count(data, "deleted"), not_found=_not_found(data))
 
     # -- progress & stats ---------------------------------------------------
@@ -169,24 +193,87 @@ class TraktService:
             ],
         )
 
-    async def history(self, kind: Literal["movies", "episodes"] | None, limit: int) -> History:
-        path = f"/sync/history/{kind}" if kind else "/sync/history"
-        data = await self._call("GET", path, params={"page": 1, "limit": limit})
+    async def watch_activity(self) -> str:
+        """A marker that changes whenever something was watched."""
+        data = await self._call("GET", "/sync/last_activities")
+        try:
+            return json.dumps([data["movies"]["watched_at"], data["episodes"]["watched_at"]])
+        except (KeyError, TypeError) as exc:
+            raise TraktError("Trakt returned a response in an unexpected format.") from exc
 
-        def parse(entry: dict[str, Any]) -> HistoryEntry | None:
+    async def history_page(self, page: int) -> Page[Play]:
+        """One page of plays, newest first."""
+        result = await self._page("/sync/history", page)
+
+        def parse(entry: dict[str, Any]) -> Play | None:
             media, episode = _watched_media(entry)
             if media is None:
                 return None
-            return HistoryEntry(
-                watched_at=str(entry.get("watched_at") or ""),
+            watched_at = str(entry["watched_at"])
+            return Play(
+                id=int(entry["id"]),
+                # Trakt's stamp for a play without a date.
+                watched_at=None if watched_at.startswith(UNKNOWN_DATE) else watched_at,
                 type=entry["type"],
+                trakt_id=media.trakt_id,
                 title=media.title,
                 year=media.year,
-                trakt_id=media.trakt_id,
-                episode=episode,
+                season=episode.season if episode else None,
+                number=episode.number if episode else None,
+                episode_title=episode.title if episode else None,
             )
 
-        return History(items=_parse_each(data, parse)[:limit])
+        # One bad page must not block the rest; the library checks the whole history.
+        plays, _ = _parse_valid(result.items, parse)
+        return Page(plays, result.page_count, result.total)
+
+    # -- recommendations ----------------------------------------------------
+
+    async def recommendations(
+        self, media_type: MediaType, *, ignore_watchlisted: bool
+    ) -> list[MediaItem]:
+        data = await self._call(
+            "GET",
+            f"/recommendations/{_PLURAL[media_type]}",
+            params={
+                "limit": 100,
+                "extended": "full",
+                "ignore_watchlisted": str(ignore_watchlisted).lower(),
+            },
+        )
+        return _parse_each(data, lambda entry: _media_item(media_type, entry))
+
+    # -- personal lists -----------------------------------------------------
+
+    async def lists(self) -> PersonalLists:
+        return PersonalLists(lists=_parse_each(await self._all("/users/me/lists"), _personal_list))
+
+    async def list_items(self, list_id: int, limit: int, offset: int) -> ListItems:
+        def parse(entry: dict[str, Any]) -> MediaSummary | None:
+            media = entry.get("type")
+            if media not in _PLURAL:
+                return None
+            return _summary(media, entry[media])
+
+        data = await self._all(f"/users/me/lists/{list_id}/items/movie,show")
+        items = _parse_each(data, parse)
+        return ListItems(items=items[offset : offset + limit], total=len(items))
+
+    async def create_list(self, name: str, description: str, privacy: Privacy) -> PersonalList:
+        body = {"name": name, "description": description, "privacy": privacy}
+        return _personal_list(await self._call("POST", "/users/me/lists", json=body))
+
+    async def update_list(self, list_id: int, changes: dict[str, str]) -> PersonalList:
+        await self._call("PUT", f"/users/me/lists/{list_id}", json=changes)
+        return _personal_list(await self._call("GET", f"/users/me/lists/{list_id}"))
+
+    async def add_to_list(self, list_id: int, items: list[MediaRef]) -> ListChange:
+        return await self._add(f"/users/me/lists/{list_id}/items", items)
+
+    async def remove_from_list(self, list_id: int, items: list[MediaRef]) -> ListChange:
+        return await self._remove(f"/users/me/lists/{list_id}/items", items)
+
+    # -- shows in progress --------------------------------------------------
 
     async def up_next(self, limit: int) -> UpNext:
         data = await self._call("GET", "/sync/progress/up_next", params={"page": 1, "limit": limit})
@@ -312,13 +399,23 @@ def escape_search_query(query: str) -> str:
 
 
 def _parse_each[T](entries: Any, parse: Callable[[dict[str, Any]], T | None]) -> list[T]:
-    """Parse a Trakt list, skipping entries of unknown or malformed shape, so one bad
-    entry cannot break the whole result.
+    """Parse a whole Trakt list, skipping entries of unknown or malformed shape.
 
     If Trakt returned entries but *every* one of them is malformed, the format has
     changed (or our parser regressed): that is raised, never reported as an empty
     list - an assistant would take it as "nothing there" and act on it.
     """
+    parsed, malformed = _parse_valid(entries, parse)
+    if malformed and not parsed:
+        raise TraktError("Trakt returned a response in an unexpected format.")
+    return parsed
+
+
+def _parse_valid[T](
+    entries: Any, parse: Callable[[dict[str, Any]], T | None]
+) -> tuple[list[T], int]:
+    """The entries that could be parsed and how many were malformed, so one bad entry
+    cannot break the whole result."""
     parsed: list[T] = []
     failures: dict[str, int] = {}
     raw = entries if isinstance(entries, list) else []
@@ -337,9 +434,7 @@ def _parse_each[T](entries: Any, parse: Callable[[dict[str, Any]], T | None]) ->
             len(raw),
             ", ".join(f"{name} x{count}" for name, count in sorted(failures.items())),
         )
-        if not parsed:
-            raise TraktError("Trakt returned a response in an unexpected format.")
-    return parsed
+    return parsed, sum(failures.values())
 
 
 def _watched_media(entry: dict[str, Any]) -> tuple[MediaSummary | None, EpisodeRef | None]:
@@ -373,6 +468,16 @@ def _media_item(media: MediaType, data: dict[str, Any]) -> MediaItem:
         slug=ids.get("slug"),
         imdb_id=ids.get("imdb"),
         overview=overview or None,
+    )
+
+
+def _personal_list(data: dict[str, Any]) -> PersonalList:
+    return PersonalList(
+        list_id=int(data["ids"]["trakt"]),
+        name=str(data["name"]),
+        privacy=str(data["privacy"]),
+        item_count=int(data["item_count"]),
+        description=data.get("description") or None,
     )
 
 

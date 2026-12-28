@@ -66,6 +66,10 @@ class ListChange(BaseModel):
     not_found: list[MediaRef] = Field(default_factory=list)
 
 
+class ListAddition(ListChange):
+    skipped_watched: list[MediaRef]
+
+
 class SeasonProgress(BaseModel):
     number: int
     aired: int
@@ -99,7 +103,7 @@ class UpNext(BaseModel):
 
 
 class HistoryEntry(BaseModel):
-    watched_at: str = Field(description="When it was watched (UTC, ISO 8601).")
+    watched_at: str | None = Field(description="UTC, ISO 8601; null if the date is unknown.")
     type: Literal["movie", "episode"]
     title: str = Field(description="Movie title, or the show title for episodes.")
     year: int | None = None
@@ -109,6 +113,44 @@ class HistoryEntry(BaseModel):
 
 class History(BaseModel):
     items: list[HistoryEntry] = Field(description="Most recent first.")
+    total: int = Field(description="Plays matching the filters (before `limit`).")
+    synced_at: str = Field(description="When this was last checked with Trakt (UTC).")
+
+
+class WatchedTitleEntry(MediaSummary):
+    plays: int = Field(description="Viewings; for shows, episodes played.")
+    last_watched_at: str | None = None
+
+
+class WatchedTitles(BaseModel):
+    items: list[WatchedTitleEntry]
+    total: int = Field(description="Matching titles (before `limit`).")
+    synced_at: str = Field(description="When this was last checked with Trakt (UTC).")
+
+
+class WatchedCheck(BaseModel):
+    watched: list[MediaRef] = Field(description="Shows count once any episode was watched.")
+    not_watched: list[MediaRef]
+
+
+Privacy = Literal["private", "link", "friends", "public"]
+
+
+class PersonalList(BaseModel):
+    list_id: int
+    name: str
+    privacy: str
+    item_count: int
+    description: str | None = None
+
+
+class PersonalLists(BaseModel):
+    lists: list[PersonalList]
+
+
+class ListItems(BaseModel):
+    items: list[MediaSummary] = Field(description="Movies and shows, in list order.")
+    total: int
 
 
 class PlaybackEntry(BaseModel):

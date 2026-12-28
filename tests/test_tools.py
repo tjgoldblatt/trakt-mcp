@@ -7,20 +7,10 @@ from typing import Any
 import httpx
 import pytest
 
-from tests.conftest import McpSession
+from tests.conftest import McpSession, error_text, ok
 from tests.fake_trakt import FakeTrakt
 from trakt_mcp.server import App
 from trakt_mcp.trakt.service import OVERVIEW_MAX_CHARS, escape_search_query, trakt_datetime
-
-
-def ok(result: dict[str, Any]) -> dict[str, Any]:
-    assert result["isError"] is False, result
-    return result["structuredContent"]  # type: ignore[no-any-return]
-
-
-def error_text(result: dict[str, Any]) -> str:
-    assert result["isError"] is True, result
-    return result["content"][0]["text"]  # type: ignore[no-any-return]
 
 
 async def test_tool_list_is_lean_and_annotated(mcp: McpSession) -> None:
@@ -34,6 +24,15 @@ async def test_tool_list_is_lean_and_annotated(mcp: McpSession) -> None:
         "get_show_progress",
         "get_up_next",
         "get_history",
+        "get_watched_titles",
+        "check_watched",
+        "get_recommendations",
+        "get_lists",
+        "get_list_items",
+        "create_list",
+        "update_list",
+        "add_to_list",
+        "remove_from_list",
         "unmark_watched",
         "mark_watched",
         "get_stats",
@@ -262,9 +261,7 @@ async def test_expired_trakt_token_is_refreshed_transparently(
     assert fake_trakt.refresh_calls == 1
 
 
-async def test_history_lists_recent_watches_newest_first(
-    mcp: McpSession, fake_trakt: FakeTrakt
-) -> None:
+async def test_history_lists_recent_watches_newest_first(mcp: McpSession) -> None:
     result = ok(await mcp.call("get_history", limit=5))
     assert [i["type"] for i in result["items"]] == ["episode", "movie"]
     episode, movie = result["items"]
@@ -277,14 +274,11 @@ async def test_history_lists_recent_watches_newest_first(
         "trakt_id": 1,
         "episode": None,
     }
-    assert fake_trakt.requests[-1].url.path == "/sync/history"
-    assert fake_trakt.requests[-1].url.params["limit"] == "5"
 
 
-async def test_history_filtered_by_type(mcp: McpSession, fake_trakt: FakeTrakt) -> None:
+async def test_history_filtered_by_type(mcp: McpSession) -> None:
     result = ok(await mcp.call("get_history", type="movies"))
     assert [i["title"] for i in result["items"]] == ["Arrival"]
-    assert fake_trakt.requests[-1].url.path == "/sync/history/movies"
 
 
 async def test_up_next_points_to_history_in_its_description(mcp: McpSession) -> None:

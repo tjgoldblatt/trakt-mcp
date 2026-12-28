@@ -1,8 +1,9 @@
-"""Entry point: ``trakt-mcp [serve|set-passphrase]`` or ``python -m trakt_mcp``.
+"""Entry point: ``trakt-mcp [serve|set-passphrase|login]`` or ``python -m trakt_mcp``.
 
 * ``serve`` (default) runs the HTTP server.
 * ``set-passphrase`` sets the owner passphrase that every sign-in asks for
   (prompted twice, or read from stdin with ``--stdin``).
+* ``login`` links the Trakt account that a local install (``LOCAL_SOCKET``) serves.
 """
 
 from __future__ import annotations
@@ -19,8 +20,10 @@ from pydantic import ValidationError
 from trakt_mcp.auth.passphrase import hash_passphrase
 from trakt_mcp.auth.provider import PASSPHRASE_SETTING
 from trakt_mcp.config import Settings
+from trakt_mcp.local import bind_private_socket, sign_in
 from trakt_mcp.server import build_app
 from trakt_mcp.storage import Store
+from trakt_mcp.trakt.errors import TraktError
 
 
 def _settings() -> Settings:
@@ -40,7 +43,7 @@ def _serve(settings: Settings) -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     app = build_app(settings)
-    uvicorn.run(
+    config = uvicorn.Config(
         app.asgi,
         host=settings.host,
         port=settings.port,
@@ -52,6 +55,18 @@ def _serve(settings: Settings) -> None:
         access_log=False,
         log_level=settings.log_level.lower(),
     )
+    sockets = [bind_private_socket(settings.local_socket)] if settings.local_socket else None
+    uvicorn.Server(config).run(sockets=sockets)
+
+
+async def _login(settings: Settings) -> str:
+    app = build_app(settings)
+    app.store.open()
+    try:
+        return await sign_in(app.store, app.oauth, app.api, app.sessions)
+    finally:
+        await app.http.aclose()
+        app.store.close()
 
 
 async def _store_passphrase(settings: Settings, passphrase: str) -> None:
@@ -78,6 +93,7 @@ def main(argv: list[str] | None = None) -> None:
     commands.add_parser("serve", help="run the server (default)")
     set_pass = commands.add_parser("set-passphrase", help="set the owner passphrase")
     set_pass.add_argument("--stdin", action="store_true", help="read it from stdin")
+    commands.add_parser("login", help="link the Trakt account of a local install")
     args = parser.parse_args(argv)
 
     settings = _settings()
@@ -88,6 +104,13 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as exc:
             sys.exit(f"trakt-mcp: {exc}")
         print("Passphrase saved. It is required for every new sign-in.")
+    elif args.command == "login":
+        if settings.local_socket is None:
+            sys.exit("trakt-mcp: login is for local installs; set LOCAL_SOCKET")
+        try:
+            print(f"Linked Trakt account: {asyncio.run(_login(settings))}")
+        except TraktError as exc:
+            sys.exit(f"trakt-mcp: {exc}")
     else:
         _serve(settings)
 

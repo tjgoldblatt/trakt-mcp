@@ -1,28 +1,64 @@
 {
   "_summary": {
-    "tools": 12,
-    "server_instructions": 834,
-    "total_chars": 18211,
-    "approx_tokens": 4552
+    "tools": 21,
+    "server_instructions": 1282,
+    "total_chars": 28581,
+    "approx_tokens": 7145
   },
   "tools": {
+    "add_to_list": {
+      "description": 61,
+      "input_schema": 564,
+      "output_schema": 619,
+      "total": 1440
+    },
     "add_to_watchlist": {
       "description": 72,
       "input_schema": 381,
       "output_schema": 530,
       "total": 1189
     },
+    "check_watched": {
+      "description": 74,
+      "input_schema": 382,
+      "output_schema": 497,
+      "total": 1109
+    },
+    "create_list": {
+      "description": 73,
+      "input_schema": 262,
+      "output_schema": 240,
+      "total": 772
+    },
     "get_history": {
-      "description": 126,
-      "input_schema": 254,
-      "output_schema": 988,
-      "total": 1522
+      "description": 150,
+      "input_schema": 690,
+      "output_schema": 1203,
+      "total": 2199
+    },
+    "get_list_items": {
+      "description": 48,
+      "input_schema": 224,
+      "output_schema": 439,
+      "total": 862
+    },
+    "get_lists": {
+      "description": 70,
+      "input_schema": 33,
+      "output_schema": 384,
+      "total": 637
     },
     "get_playback": {
       "description": 156,
       "input_schema": 254,
       "output_schema": 1233,
       "total": 1802
+    },
+    "get_recommendations": {
+      "description": 77,
+      "input_schema": 281,
+      "output_schema": 502,
+      "total": 1021
     },
     "get_show_progress": {
       "description": 124,
@@ -42,6 +78,12 @@
       "output_schema": 1037,
       "total": 1473
     },
+    "get_watched_titles": {
+      "description": 109,
+      "input_schema": 286,
+      "output_schema": 687,
+      "total": 1242
+    },
     "get_watchlist": {
       "description": 79,
       "input_schema": 233,
@@ -53,6 +95,12 @@
       "input_schema": 1693,
       "output_schema": 375,
       "total": 2503
+    },
+    "remove_from_list": {
+      "description": 66,
+      "input_schema": 442,
+      "output_schema": 530,
+      "total": 1243
     },
     "remove_from_watchlist": {
       "description": 63,
@@ -77,6 +125,12 @@
       "input_schema": 1093,
       "output_schema": 373,
       "total": 1904
+    },
+    "update_list": {
+      "description": 72,
+      "input_schema": 411,
+      "output_schema": 240,
+      "total": 919
     }
   }
 }

@@ -18,8 +18,8 @@ your watch progress — from Claude on your phone, Claude Code, or any other MCP
 > "How many episodes of *Severance* do I have left?"
 > "I already watched *BlackBerry* - get it off my continue-watching list."
 
-It is deliberately **not** a wrapper around all of Trakt's 300+ endpoints. Twelve
-focused tools keep the assistant's context small and its tool choices reliable.
+It is deliberately **not** a wrapper around all of Trakt's 300+ endpoints. A small
+set of focused tools keeps the assistant's context small and its tool choices reliable.
 
 > **Status:** early (0.x), built for personal self-hosting. Provided as-is.
 
@@ -32,7 +32,13 @@ focused tools keep the assistant's context small and its tool choices reliable.
 | `add_to_watchlist` | Add movies/shows by Trakt ID. Reports a full watchlist clearly. |
 | `remove_from_watchlist` | Remove movies/shows by Trakt ID. |
 | `get_show_progress` | Watched / aired / remaining episodes, next episode, per-season breakdown. |
-| `get_history` | What you watched most recently (movies and episodes). |
+| `get_history` | Every viewing, newest first, filtered by title, type or date. |
+| `get_watched_titles` | Each movie or show you ever watched, once. |
+| `check_watched` | Which of the given titles you already watched. |
+| `get_recommendations` | Trakt's suggestions without anything you watched. |
+| `get_lists`, `get_list_items` | Your personal lists and what is on them. |
+| `create_list`, `update_list` | Make a list (private by default), rename it or change its privacy. |
+| `add_to_list`, `remove_from_list` | Change a list; adding can skip watched titles. |
 | `get_up_next` | Shows you are in the middle of, with what is next. |
 | `mark_watched` | Record watched movies, episodes, whole seasons or whole shows (now, a date, the air date, or unknown). |
 | `unmark_watched` | Remove all plays of movies, episodes, seasons or shows from the history (undo). |
@@ -42,6 +48,10 @@ focused tools keep the assistant's context small and its tool choices reliable.
 
 All tools carry MCP annotations (`readOnlyHint`, `destructiveHint`, …) so clients can
 ask for confirmation before changes.
+
+The history tools read a local copy, which is brought up to date before it is used
+(at most once a minute). All requests share one limiter that stays below Trakt's limits
+and, after a 429, sends nothing until the wait is over.
 
 ## How sign-in works
 
@@ -117,6 +127,20 @@ read-only root filesystem and keeps its state in the `/data` volume (~50 MB RAM)
 3. **Claude Code:** `claude mcp add --transport http trakt https://<your-host>/mcp`
 4. **Other MCP clients:** add the client's OAuth callback URL to `ALLOWED_REDIRECT_URIS`.
 
+## Local mode
+
+For one account on a machine where a tunnel client or proxy already controls who may
+connect. The server listens on a Unix socket only, with no port and no web sign-in.
+
+1. Set `TRAKT_CLIENT_ID`, `DATA_DIR` and `LOCAL_SOCKET=/run/trakt-mcp/mcp.sock`.
+2. Run `trakt-mcp login` and enter the code it prints at trakt.tv/activate.
+3. Run `trakt-mcp`. The history is synced every 15 minutes.
+4. Point the tunnel at the socket, URL `http://localhost/mcp`.
+
+**Everyone who can open the socket can read and change your Trakt account.** Its mode
+is 0660, so run the tunnel as a different user in the server's group, and never put a
+public proxy in front of it without its own authentication.
+
 ## Configuration
 
 | Variable | Required | Default | Description |
@@ -124,8 +148,9 @@ read-only root filesystem and keeps its state in the `/data` volume (~50 MB RAM)
 | `TRAKT_CLIENT_ID` | yes | – | Client ID of your Trakt app |
 | `TRAKT_CLIENT_SECRET` | no | – | Sent to Trakt's token endpoints if set |
 | `TRAKT_REDIRECT_URI` | no | `http://localhost:8000/trakt/callback` | A redirect URI registered for your Trakt app (used on token refresh) |
-| `PUBLIC_URL` | yes | – | External `https://` base URL, no path |
-| `ALLOWED_TRAKT_USERS` | yes | – | Comma-separated Trakt slugs (`trakt.tv/users/<slug>`) |
+| `LOCAL_SOCKET` | no | – | Path of a Unix socket; turns on [local mode](#local-mode) |
+| `PUBLIC_URL` | yes, except in local mode | – | External `https://` base URL, no path |
+| `ALLOWED_TRAKT_USERS` | yes, except in local mode | – | Comma-separated Trakt slugs (`trakt.tv/users/<slug>`) |
 | `ALLOWED_REDIRECT_URIS` | no | Claude + loopback | Comma-separated; trailing `/*` = any path below |
 | `MAX_REGISTERED_CLIENTS` | no | `200` | Unapproved clients kept before the oldest are evicted |
 | `ACCESS_TOKEN_TTL_SECONDS` | no | `3600` | Lifetime of MCP access tokens |

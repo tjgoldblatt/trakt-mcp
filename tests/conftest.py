@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import re
 import secrets
@@ -49,6 +50,9 @@ class Clock:
     def __call__(self) -> float:
         return self.now
 
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
 
 @pytest.fixture
 def clock() -> Clock:
@@ -56,8 +60,8 @@ def clock() -> Clock:
 
 
 @pytest.fixture
-def fake_trakt() -> FakeTrakt:
-    return FakeTrakt()
+def fake_trakt(clock: Clock) -> FakeTrakt:
+    return FakeTrakt(clock=clock)
 
 
 @pytest.fixture
@@ -65,11 +69,18 @@ def settings(tmp_path: Path) -> Settings:
     return make_settings(tmp_path)
 
 
+def new_app(settings: Settings, fake_trakt: FakeTrakt, clock: Clock) -> App:
+    return build_app(
+        settings,
+        http=httpx.AsyncClient(transport=fake_trakt.transport()),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+
 @pytest.fixture
 async def app(settings: Settings, fake_trakt: FakeTrakt, clock: Clock) -> AsyncIterator[App]:
-    application = build_app(
-        settings, http=httpx.AsyncClient(transport=fake_trakt.transport()), clock=clock
-    )
+    application = new_app(settings, fake_trakt, clock)
     # The lifespan owns an anyio task group, which must be entered and exited in
     # the same task; pytest-asyncio runs fixture setup and teardown in different
     # tasks, so the lifespan lives in its own task.
@@ -225,7 +236,7 @@ async def login(client: httpx.AsyncClient, fake: FakeTrakt, clock: Clock) -> Tok
 class McpSession:
     """Minimal JSON-RPC client for the stateless streamable-HTTP endpoint."""
 
-    def __init__(self, client: httpx.AsyncClient, access_token: str) -> None:
+    def __init__(self, client: httpx.AsyncClient, access_token: str | None) -> None:
         self._client = client
         self._token = access_token
         self._id = 0
@@ -236,7 +247,7 @@ class McpSession:
             "/mcp",
             json={"jsonrpc": "2.0", "id": self._id, "method": method, "params": params or {}},
             headers={
-                "Authorization": f"Bearer {self._token}",
+                **({"Authorization": f"Bearer {self._token}"} if self._token else {}),
                 "Accept": "application/json, text/event-stream",
                 "MCP-Protocol-Version": "2025-06-18",
             },
@@ -257,6 +268,28 @@ class McpSession:
         response = await self.rpc("tools/call", {"name": tool, "arguments": arguments})
         assert response.status_code == 200, response.text
         return response.json()["result"]  # type: ignore[no-any-return]
+
+
+def ok(result: dict[str, Any]) -> dict[str, Any]:
+    assert result["isError"] is False, result
+    return result["structuredContent"]  # type: ignore[no-any-return]
+
+
+def error_text(result: dict[str, Any]) -> str:
+    assert result["isError"] is True, result
+    return result["content"][0]["text"]  # type: ignore[no-any-return]
+
+
+@contextlib.asynccontextmanager
+async def running(
+    app: App, *, base_url: str = BASE_URL, access_token: str | None = None
+) -> AsyncIterator[McpSession]:
+    """Start ``app`` like the server does; leaving the block shuts it down."""
+    async with (
+        app.asgi.router.lifespan_context(app.asgi),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app.asgi), base_url=base_url) as http,
+    ):
+        yield McpSession(http, access_token)
 
 
 @pytest.fixture

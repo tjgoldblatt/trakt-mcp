@@ -8,6 +8,7 @@ import pytest
 from tests.fake_trakt import CLIENT_ID, FakeTrakt
 from trakt_mcp.storage import Grant, Store, TraktTokens
 from trakt_mcp.trakt.errors import TraktAuthError, TraktForbiddenError
+from trakt_mcp.trakt.gate import RateGate
 from trakt_mcp.trakt.http import TraktOAuth
 from trakt_mcp.trakt.sessions import REFRESH_MARGIN_SECONDS, ReconnectRequiredError, TraktSessions
 
@@ -45,6 +46,7 @@ def sessions(store: Store, fake: FakeTrakt) -> TraktSessions:
         client_id=CLIENT_ID,
         client_secret=None,
         redirect_uri="https://x/trakt/callback",
+        gate=RateGate(store, asyncio.sleep),
     )
     return TraktSessions(store, oauth)
 

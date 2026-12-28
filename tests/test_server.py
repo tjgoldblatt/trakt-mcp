@@ -1,10 +1,10 @@
 import asyncio
 import io
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
+import uvicorn
 
 from tests.conftest import BASE_URL, Tokens
 from trakt_mcp import __main__ as entrypoint
@@ -66,7 +66,7 @@ def test_main_reports_config_errors_without_values(
     with pytest.raises(SystemExit) as exit_info:
         entrypoint.main([])
     message = str(exit_info.value.code)
-    assert "TRAKT_CLIENT_ID" in message and "PUBLIC_URL" in message
+    assert "TRAKT_CLIENT_ID" in message
     assert "very-secret-value" not in message
 
 
@@ -76,13 +76,15 @@ def test_main_starts_uvicorn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setenv("ALLOWED_TRAKT_USERS", "alice")
     monkeypatch.setenv("PUBLIC_URL", BASE_URL)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(entrypoint.uvicorn, "run", lambda app, **kw: calls.append(kw))
+    started: list[uvicorn.Config] = []
+    monkeypatch.setattr(
+        entrypoint.uvicorn.Server, "run", lambda self, sockets: started.append(self.config)
+    )
     entrypoint.main([])
-    assert calls[0]["port"] == 8000
-    assert calls[0]["proxy_headers"] is False
-    assert calls[0]["server_header"] is False
-    assert calls[0]["access_log"] is False
+    assert started[0].port == 8000
+    assert started[0].proxy_headers is False
+    assert started[0].server_header is False
+    assert started[0].access_log is False
 
 
 def test_set_passphrase_command(

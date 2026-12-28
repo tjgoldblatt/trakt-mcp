@@ -21,13 +21,14 @@ thread. A single connection guarded by a lock is plenty for a personal server.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,20 @@ CREATE TABLE IF NOT EXISTS trakt_tokens (
     expires_at    INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS plays (
+    subject       TEXT NOT NULL,
+    id            INTEGER NOT NULL,
+    watched_at    TEXT, -- NULL: unknown
+    type          TEXT NOT NULL CHECK (type IN ('movie', 'episode')),
+    trakt_id      INTEGER NOT NULL,
+    title         TEXT NOT NULL,
+    year          INTEGER,
+    season        INTEGER,
+    number        INTEGER,
+    episode_title TEXT,
+    PRIMARY KEY (subject, id)
+);
+CREATE INDEX IF NOT EXISTS plays_by_date ON plays (subject, watched_at);
 """
 
 
@@ -105,6 +120,63 @@ class TraktTokens:
     expires_at: int
 
 
+@dataclass(frozen=True, slots=True)
+class Play:
+    """One viewing; ``trakt_id``, ``title`` and ``year`` are the movie's or the show's."""
+
+    id: int
+    watched_at: str | None
+    type: str
+    trakt_id: int
+    title: str
+    year: int | None = None
+    season: int | None = None
+    number: int | None = None
+    episode_title: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PlayFilter:
+    type: str | None = None
+    title: str | None = None
+    since: str | None = None
+    until: str | None = None
+
+    def where(self, subject: str) -> tuple[str, list[str]]:
+        clauses, values = ["subject = ?"], [subject]
+        for clause, value in (
+            ("type = ?", self.type),
+            ("instr(casefold(title), casefold(?)) > 0", self.title),
+            ("watched_at >= ?", self.since),
+            ("watched_at < ?", self.until),
+        ):
+            if value is not None:
+                clauses.append(clause)
+                values.append(value)
+        return " AND ".join(clauses), values
+
+
+@dataclass(frozen=True, slots=True)
+class WatchedTitle:
+    type: str
+    trakt_id: int
+    title: str
+    year: int | None
+    plays: int
+    last_watched_at: str | None
+
+
+@contextlib.contextmanager
+def _transaction(c: sqlite3.Connection) -> Iterator[None]:
+    c.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        c.execute("ROLLBACK")
+        raise
+    c.execute("COMMIT")
+
+
 class Store:
     """Async facade over a small SQLite database."""
 
@@ -119,28 +191,35 @@ class Store:
     def open(self) -> None:
         """Create the database (mode 0600) and schema if needed."""
         if self._path != Path(":memory:"):
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             self._path.touch(mode=0o600, exist_ok=True)
             self._path.chmod(0o600)
         conn = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(_SCHEMA)
+        # SQLite's own lower() only knows ASCII.
+        conn.create_function("casefold", 1, str.casefold, deterministic=True)
         self._conn = conn
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        # Closing the connection under a running query crashes the process.
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def now(self) -> int:
         return int(self._clock())
 
+    def time(self) -> float:
+        return self._clock()
+
     async def _run[T](self, fn: Callable[[sqlite3.Connection], T]) -> T:
         def locked() -> T:
-            if self._conn is None:
-                raise RuntimeError("Store is not open")
             with self._lock:
+                if self._conn is None:
+                    raise RuntimeError("Store is not open")
                 return fn(self._conn)
 
         return await asyncio.to_thread(locked)
@@ -481,10 +560,89 @@ class Store:
 
         return await self._run(op)
 
-    async def delete_trakt_tokens(self, subject: str) -> None:
+    async def delete_trakt_tokens(self, subject: str, refresh_token: str) -> None:
+        """Delete the user's tokens, unless they were replaced since."""
         await self._run(
-            lambda c: c.execute("DELETE FROM trakt_tokens WHERE subject = ?", (subject,))
+            lambda c: c.execute(
+                "DELETE FROM trakt_tokens WHERE subject = ? AND refresh_token = ?",
+                (subject, refresh_token),
+            )
         )
+
+    # -- watch history --------------------------------------------------------
+
+    async def add_plays(self, subject: str, plays: list[Play]) -> int:
+        """Store plays; returns how many were new or changed."""
+
+        def op(c: sqlite3.Connection) -> int:
+            before = c.total_changes
+            with _transaction(c):
+                c.executemany(_INSERT_PLAY, [(subject, *astuple(play)) for play in plays])
+            return c.total_changes - before
+
+        return await self._run(op)
+
+    async def replace_plays(self, subject: str, plays: list[Play]) -> None:
+        def op(c: sqlite3.Connection) -> None:
+            with _transaction(c):
+                # Rewriting unchanged rows every day would wear out an SD card.
+                c.execute(
+                    "DELETE FROM plays WHERE subject = ?"
+                    " AND id NOT IN (SELECT value FROM json_each(?))",
+                    (subject, json.dumps([play.id for play in plays])),
+                )
+                c.executemany(_INSERT_PLAY, [(subject, *astuple(play)) for play in plays])
+
+        await self._run(op)
+
+    async def count_plays(self, subject: str, only: PlayFilter = PlayFilter()) -> int:  # noqa: B008
+        where, values = only.where(subject)
+
+        def op(c: sqlite3.Connection) -> int:
+            query = f"SELECT COUNT(*) FROM plays WHERE {where}"  # noqa: S608  # nosec B608
+            return int(c.execute(query, values).fetchone()[0])
+
+        return await self._run(op)
+
+    async def list_plays(
+        self, subject: str, only: PlayFilter, limit: int, offset: int
+    ) -> list[Play]:
+        """Plays matching ``only``, newest first."""
+        where, values = only.where(subject)
+
+        def op(c: sqlite3.Connection) -> list[Play]:
+            query = (
+                "SELECT id, watched_at, type, trakt_id, title, year, season, number,"  # noqa: S608  # nosec B608
+                f" episode_title FROM plays WHERE {where}"
+                " ORDER BY watched_at DESC, id DESC LIMIT ? OFFSET ?"
+            )
+            return [Play(*row) for row in c.execute(query, [*values, limit, offset])]
+
+        return await self._run(op)
+
+    async def watched_titles(self, subject: str) -> list[WatchedTitle]:
+        """Every movie and show with at least one play, most recently watched first."""
+
+        def op(c: sqlite3.Connection) -> list[WatchedTitle]:
+            rows = c.execute(
+                "SELECT CASE type WHEN 'movie' THEN 'movie' ELSE 'show' END, trakt_id, title,"
+                " year, COUNT(*), MAX(watched_at) FROM plays WHERE subject = ?"
+                " GROUP BY type, trakt_id ORDER BY MAX(watched_at) DESC, trakt_id",
+                (subject,),
+            )
+            return [WatchedTitle(*row) for row in rows]
+
+        return await self._run(op)
+
+
+_INSERT_PLAY = (
+    "INSERT INTO plays (subject, id, watched_at, type, trakt_id, title, year, season,"
+    " number, episode_title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    " ON CONFLICT DO UPDATE SET watched_at = excluded.watched_at, title = excluded.title,"
+    " year = excluded.year, episode_title = excluded.episode_title"
+    " WHERE (watched_at, title, year, episode_title) IS NOT"
+    " (excluded.watched_at, excluded.title, excluded.year, excluded.episode_title)"
+)
 
 
 def _row_to_grant(row: tuple[Any, ...]) -> Grant:

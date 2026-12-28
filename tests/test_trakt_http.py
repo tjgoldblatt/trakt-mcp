@@ -1,8 +1,12 @@
+import asyncio
 import json
+from collections.abc import Iterator
+from pathlib import Path
 
 import httpx
 import pytest
 
+from trakt_mcp.storage import Store
 from trakt_mcp.trakt.errors import (
     TraktAuthError,
     TraktError,
@@ -12,7 +16,23 @@ from trakt_mcp.trakt.errors import (
     TraktRateLimitError,
     TraktUnavailableError,
 )
+from trakt_mcp.trakt.gate import RateGate
 from trakt_mcp.trakt.http import DevicePollStatus, TokenResponse, TraktApi, TraktOAuth
+
+_stores: list[Store] = []
+
+
+@pytest.fixture(autouse=True)
+def close_stores() -> Iterator[None]:
+    yield
+    while _stores:
+        _stores.pop().close()
+
+
+def gate() -> RateGate:
+    _stores.append(Store(Path(":memory:")))
+    _stores[-1].open()
+    return RateGate(_stores[-1], asyncio.sleep)
 
 
 def oauth(handler: httpx.MockTransport, secret: str | None = None) -> TraktOAuth:
@@ -22,6 +42,7 @@ def oauth(handler: httpx.MockTransport, secret: str | None = None) -> TraktOAuth
         client_id="cid",
         client_secret=secret,
         redirect_uri="https://m1.example.com/trakt/callback",
+        gate=gate(),
     )
 
 
@@ -33,6 +54,7 @@ def api(status: int, body: object = None, headers: dict[str, str] | None = None)
         httpx.AsyncClient(transport=httpx.MockTransport(handle)),
         api_url="https://api.trakt.tv",
         client_id="cid",
+        gate=gate(),
     )
 
 
@@ -138,11 +160,21 @@ async def test_refresh_includes_secret_when_configured() -> None:
 
 @pytest.mark.parametrize(
     ("status", "error"),
-    [(400, TraktAuthError), (401, TraktAuthError), (503, TraktUnavailableError)],
+    [(429, TraktRateLimitError), (503, TraktUnavailableError), (400, TraktError)],
 )
-async def test_token_errors(status: int, error: type[Exception]) -> None:
+async def test_token_errors_that_leave_the_sign_in_valid(
+    status: int, error: type[Exception]
+) -> None:
     transport = httpx.MockTransport(lambda r: httpx.Response(status, json={"error": "x"}))
-    with pytest.raises(error):
+    with pytest.raises(error) as raised:
+        await oauth(transport).refresh("r")
+    assert not isinstance(raised.value, TraktAuthError)
+
+
+async def test_dead_refresh_token_requires_a_new_sign_in() -> None:
+    body = {"error": "invalid_grant"}
+    transport = httpx.MockTransport(lambda r: httpx.Response(400, json=body))
+    with pytest.raises(TraktAuthError):
         await oauth(transport).refresh("r")
 
 
@@ -171,6 +203,7 @@ async def test_api_sends_required_headers() -> None:
         httpx.AsyncClient(transport=httpx.MockTransport(handle)),
         api_url="https://api.trakt.tv/",
         client_id="cid",
+        gate=gate(),
     )
     assert await client.request("GET", "/users/settings", access_token="tok") == {"ok": True}
     headers = seen[0].headers
@@ -221,6 +254,7 @@ async def test_api_network_error() -> None:
         httpx.AsyncClient(transport=httpx.MockTransport(boom)),
         api_url="https://api.trakt.tv",
         client_id="cid",
+        gate=gate(),
     )
     with pytest.raises(TraktUnavailableError):
         await client.request("GET", "/x", access_token="t")

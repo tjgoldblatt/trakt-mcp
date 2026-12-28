@@ -7,9 +7,11 @@ our own functions.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -41,8 +43,60 @@ SHOWS: dict[int, dict[str, Any]] = {
 }
 
 
+def movie_play(play_id: int, trakt_id: int, watched_at: str) -> dict[str, Any]:
+    movie = MOVIES[trakt_id]
+    return {"id": play_id, "watched_at": watched_at, "type": "movie", "movie": movie}
+
+
+def episode_play(play_id: int, number: int, watched_at: str) -> dict[str, Any]:
+    return {
+        "id": play_id,
+        "watched_at": watched_at,
+        "type": "episode",
+        "episode": {"season": 2, "number": number, "title": "Who Is Alive?"},
+        "show": SHOWS[10],
+    }
+
+
+def _played_at(item: dict[str, Any]) -> str:
+    """Trakt stamps a play without a date as 1970-01-01."""
+    when = str(item.get("watched_at", "2026-11-08T20:00:00.000Z"))
+    return "1970-01-01T00:00:00.000Z" if when == "unknown" else when
+
+
+def _page(items: list[Any], query: dict[str, list[str]]) -> httpx.Response:
+    page, limit = int(query.get("page", ["1"])[0]), int(query.get("limit", ["10"])[0])
+    return httpx.Response(
+        200,
+        json=items[(page - 1) * limit : page * limit],
+        headers={
+            "X-Pagination-Page-Count": str(-(-len(items) // limit)),
+            "X-Pagination-Item-Count": str(len(items)),
+        },
+    )
+
+
+def _list_json(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": entry["name"],
+        "description": entry["description"],
+        "privacy": entry["privacy"],
+        "item_count": len(entry["items"]),
+        "ids": {"trakt": entry["id"], "slug": "x"},
+    }
+
+
+@dataclass
+class LateAnswer:
+    """An answer Trakt has decided on but that has not arrived yet."""
+
+    decided: asyncio.Event = field(default_factory=asyncio.Event)
+    arrive: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 @dataclass
 class FakeTrakt:
+    clock: Callable[[], float] = time.time
     username: str = "alice"
     watchlist_limit: int = 100
     access_ttl: int = 86400
@@ -68,23 +122,56 @@ class FakeTrakt:
             {"progress": 10, "paused_at": "x", "id": 499, "type": "movie"},  # malformed
         ]
     )
+    # Everything ever watched; bump ``activity`` when a test changes it.
+    plays: list[dict[str, Any]] = field(
+        default_factory=lambda: [
+            episode_play(2, 3, "2026-11-06T21:10:00.000Z"),
+            movie_play(1, 1, "2026-11-01T20:00:00.000Z"),
+            # Unknown shapes are skipped.
+            {"id": 0, "watched_at": "2026-10-01T20:00:00.000Z", "type": "season"},
+        ]
+    )
+    activity: str = "2026-11-06T21:10:00.000Z"
+    # list_id -> list, with its (type, trakt_id) entries under "items"
+    lists: dict[int, dict[str, Any]] = field(default_factory=dict)
+    list_limit: int = 100
+    fail_token_with: int | None = None  # status for every /oauth/token request
     requests: list[httpx.Request] = field(default_factory=list)
     # device_code -> [user_code, status] with status pending|approved|denied|used
     devices: dict[str, list[str]] = field(default_factory=dict)
+    new_device_status: str = "pending"
     device_interval: int = 5
+    device_expires_in: int = 600
     access_tokens: set[str] = field(default_factory=set)
     refresh_tokens: set[str] = field(default_factory=set)
     refresh_calls: int = 0
     revoked: int = 0
     fail_next: int | None = None  # force the next API call to return this status
+    retry_after: str | None = "30"  # sent with ``fail_next``
+    fail_history_page: int | None = None  # this page of plays fails once with a 503
+    down: bool = False  # every API call returns a 503
+    late: dict[str, LateAnswer] = field(default_factory=dict)  # by path
     # Playback DELETEs that succeed before every further one fails with this status.
     deletes_before_failure: int | None = None
     delete_failure_status: int = 429
 
     def transport(self) -> httpx.MockTransport:
-        return httpx.MockTransport(self.handle)
+        async def answer(request: httpx.Request) -> httpx.Response:
+            response = self.handle(request)
+            late = self.late.pop(request.url.path, None)
+            if late:
+                late.decided.set()
+                await late.arrive.wait()
+            return response
+
+        return httpx.MockTransport(answer)
 
     # -- helpers for tests --------------------------------------------------
+
+    def delay(self, path: str) -> LateAnswer:
+        """Hold back the answer to the next request for ``path``."""
+        self.late[path] = LateAnswer()
+        return self.late[path]
 
     def approve_device(self, status: str = "approved") -> None:
         """Simulate the user entering the latest code at trakt.tv/activate."""
@@ -101,7 +188,7 @@ class FakeTrakt:
             "token_type": "bearer",
             "expires_in": self.access_ttl,
             "scope": "public",
-            "created_at": int(time.time()),
+            "created_at": int(self.clock()),
         }
 
     # -- transport ----------------------------------------------------------
@@ -119,9 +206,12 @@ class FakeTrakt:
             token = request.headers.get("authorization", "").removeprefix("Bearer ")
             if token not in self.access_tokens:
                 return httpx.Response(401)
+            if self.down:
+                return httpx.Response(503)
             if self.fail_next is not None:
                 status, self.fail_next = self.fail_next, None
-                return httpx.Response(status, headers={"Retry-After": "30"})
+                headers = {"Retry-After": self.retry_after} if self.retry_after else {}
+                return httpx.Response(status, headers=headers)
             if url.path.startswith("/sync/playback"):
                 rest = url.path.removeprefix("/sync/playback").strip("/")
                 return self._playback(request.method, rest, parse_qs(url.query))
@@ -141,14 +231,14 @@ class FakeTrakt:
         if path == "/oauth/device/code":
             device_code = secrets.token_hex(16)
             user_code = secrets.token_hex(4).upper()
-            self.devices[device_code] = [user_code, "pending"]
+            self.devices[device_code] = [user_code, self.new_device_status]
             return httpx.Response(
                 200,
                 json={
                     "device_code": device_code,
                     "user_code": user_code,
                     "verification_url": "https://trakt.tv/activate",
-                    "expires_in": 600,
+                    "expires_in": self.device_expires_in,
                     "interval": self.device_interval,
                 },
             )
@@ -169,6 +259,8 @@ class FakeTrakt:
             return httpx.Response(200, json=self._tokens())
         if path != "/oauth/token":
             return httpx.Response(404)
+        if self.fail_token_with is not None:
+            return httpx.Response(self.fail_token_with)
         if body["grant_type"] == "refresh_token":
             self.refresh_calls += 1
             if body.get("refresh_token") not in self.refresh_tokens:
@@ -177,7 +269,7 @@ class FakeTrakt:
             return httpx.Response(200, json=self._tokens())
         return httpx.Response(400, json={"error": "unsupported_grant_type"})
 
-    def _api(
+    def _api(  # noqa: PLR0912 - one branch per endpoint
         self, request: httpx.Request, path: str, query: dict[str, list[str]]
     ) -> httpx.Response:
         method = request.method
@@ -216,7 +308,7 @@ class FakeTrakt:
                 for i, (m, tid, at) in enumerate(self.watchlist)
                 if m == media
             ]
-            return httpx.Response(200, json=items)
+            return _page(items, query)
         if method == "POST" and path in ("/sync/watchlist", "/sync/watchlist/remove"):
             return self._change_watchlist(json.loads(request.content), path.endswith("remove"))
         if method == "GET" and path == "/shows/10":
@@ -262,38 +354,32 @@ class FakeTrakt:
                     }
                 ],
             )
-        if method == "GET" and path.startswith("/sync/history"):
-            kind = path.removeprefix("/sync/history").strip("/")
-            entries = [
-                {
-                    "id": 2,
-                    "watched_at": "2026-11-06T21:10:00.000Z",
-                    "action": "watch",
-                    "type": "episode",
-                    "episode": {"season": 2, "number": 3, "title": "Who Is Alive?"},
-                    "show": SHOWS[10],
-                },
-                {
-                    "id": 1,
-                    "watched_at": "2026-11-01T20:00:00.000Z",
-                    "action": "watch",
-                    "type": "movie",
-                    "movie": MOVIES[1],
-                },
-                {
-                    "id": 0,
-                    "watched_at": "2026-10-01T20:00:00.000Z",
-                    "action": "watch",
-                    "type": "season",
-                },  # unknown shapes are skipped
-            ]
-            if kind:
-                entries = [e for e in entries if f"{e['type']}s" == kind]
-            limit = int(query.get("limit", ["10"])[0])
-            return httpx.Response(200, json=entries[:limit])
+        if method == "GET" and path == "/sync/last_activities":
+            stamp = {"watched_at": self.activity}
+            return httpx.Response(200, json={"movies": stamp, "episodes": stamp})
+        if method == "GET" and path == "/sync/history":
+            if query["page"] == [str(self.fail_history_page)]:
+                self.fail_history_page = None
+                return httpx.Response(503)
+            newest_first = sorted(self.plays, key=lambda p: p["watched_at"], reverse=True)
+            return _page(newest_first, query)
+        if method == "GET" and path.startswith("/recommendations/"):
+            catalogue = MOVIES if path.endswith("movies") else SHOWS
+            return httpx.Response(200, json=list(catalogue.values()))
+        if path.startswith("/users/me/lists"):
+            return self._lists(request, path.removeprefix("/users/me/lists").strip("/"), query)
         if method == "POST" and path in ("/sync/history", "/sync/history/remove"):
             body = json.loads(request.content)
             self.history.append(body)
+            for movie in body.get("movies", []):
+                tid = movie["ids"]["trakt"]
+                if tid not in MOVIES:
+                    continue
+                if path.endswith("remove"):
+                    self.plays = [p for p in self.plays if p.get("movie") != MOVIES[tid]]
+                else:
+                    play_id = max((p["id"] for p in self.plays), default=0) + 1
+                    self.plays.append(movie_play(play_id, tid, _played_at(movie)))
             movies, episodes, missing = self._count_history(body)
             key = "deleted" if path.endswith("remove") else "added"
             return httpx.Response(
@@ -313,6 +399,51 @@ class FakeTrakt:
                 },
             )
         return httpx.Response(404)
+
+    def _lists(
+        self, request: httpx.Request, rest: str, query: dict[str, list[str]]
+    ) -> httpx.Response:
+        body = json.loads(request.content) if request.content else {}
+        if not rest:
+            if request.method == "GET":
+                return _page([_list_json(entry) for entry in self.lists.values()], query)
+            list_id = len(self.lists) + 1
+            self.lists[list_id] = {"id": list_id, "description": "", "items": [], **body}
+            return httpx.Response(201, json=_list_json(self.lists[list_id]))
+        number, _, action = rest.partition("/")
+        found = self.lists.get(int(number))
+        if found is None:
+            return httpx.Response(404)
+        if not action:
+            found.update(body)
+            return httpx.Response(200, json=_list_json(found))
+        if request.method == "GET":
+            catalogue = {"movie": MOVIES, "show": SHOWS}
+            return _page(
+                [{"type": kind, kind: catalogue[kind][tid]} for kind, tid in found["items"]], query
+            )
+        return self._change_list(found["items"], body, action.endswith("remove"))
+
+    def _change_list(
+        self, items: list[tuple[str, int]], body: dict[str, Any], remove: bool
+    ) -> httpx.Response:
+        wanted = [
+            (kind, entry["ids"]["trakt"])
+            for kind in ("movie", "show")
+            for entry in body.get(f"{kind}s", [])
+        ]
+        present = [item for item in wanted if item in items]
+        if remove:
+            for item in present:
+                items.remove(item)
+            return httpx.Response(200, json={"deleted": {"movies": len(present)}})
+        new = [item for item in wanted if item not in items]
+        if len(items) + len(new) > self.list_limit:
+            return httpx.Response(420)
+        items.extend(new)
+        return httpx.Response(
+            201, json={"added": {"movies": len(new)}, "existing": {"movies": len(present)}}
+        )
 
     def _playback(self, method: str, rest: str, query: dict[str, list[str]]) -> httpx.Response:
         """GET /sync/playback[/movies|/episodes] and DELETE /sync/playback/{id}."""
