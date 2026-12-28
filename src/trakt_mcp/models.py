@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 MediaType = Literal["movie", "show"]
 
@@ -68,6 +68,37 @@ class ListChange(BaseModel):
 
 class ListAddition(ListChange):
     skipped_watched: list[MediaRef]
+
+
+class RatingEntry(MediaSummary):
+    rating: int
+    rated_at: str | None = None
+
+
+class Ratings(BaseModel):
+    items: list[RatingEntry] = Field(description="Most recently rated first.")
+    total: int = Field(description="Ratings of this type (before `limit`).")
+    unreadable: int = Field(description="Ratings missing here: Trakt sent them malformed.")
+
+
+class RatingSelector(MediaRef):
+    rating: int | None = Field(ge=1, le=10, description="null removes the rating.")
+    rated_at: AwareDatetime | None = Field(
+        default=None, description="Only if the user gave a time; omit for now."
+    )
+
+
+class RatingChange(BaseModel):
+    saved: int = Field(
+        description="Trakt's count. If saved + removed + not_found is less than sent, "
+        "check with `get_ratings`."
+    )
+    removed: int
+    not_found: list[MediaRef]
+    unconfirmed: list[MediaRef] = Field(
+        default_factory=list, description="Removals that failed; check before retrying."
+    )
+    retry_after_seconds: int | None = None
 
 
 class SeasonProgress(BaseModel):

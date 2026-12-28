@@ -1,9 +1,9 @@
 {
   "_summary": {
-    "tools": 21,
-    "server_instructions": 1282,
-    "total_chars": 28581,
-    "approx_tokens": 7145
+    "tools": 23,
+    "server_instructions": 1238,
+    "total_chars": 31409,
+    "approx_tokens": 7852
   },
   "tools": {
     "add_to_list": {
@@ -53,6 +53,12 @@
       "input_schema": 254,
       "output_schema": 1233,
       "total": 1802
+    },
+    "get_ratings": {
+      "description": 56,
+      "input_schema": 286,
+      "output_schema": 671,
+      "total": 1158
     },
     "get_recommendations": {
       "description": 77,
@@ -119,6 +125,12 @@
       "input_schema": 437,
       "output_schema": 502,
       "total": 1173
+    },
+    "set_ratings": {
+      "description": 119,
+      "input_schema": 678,
+      "output_schema": 721,
+      "total": 1714
     },
     "unmark_watched": {
       "description": 224,

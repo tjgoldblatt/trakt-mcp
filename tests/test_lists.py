@@ -109,7 +109,7 @@ async def test_a_full_list_says_that_nothing_was_added(
     text = error_text(
         await mcp.call("add_to_list", list_id=list_id, items=items, skip_watched=False)
     )
-    assert "account limit for lists is reached; nothing was changed" in text
+    assert "account limit is reached; nothing was changed" in text
 
 
 async def test_a_list_longer_than_a_page_is_complete(

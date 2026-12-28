@@ -39,6 +39,9 @@ from trakt_mcp.models import (
     PlaybackProgress,
     PlaybackRemoval,
     Privacy,
+    RatingChange,
+    Ratings,
+    RatingSelector,
     SearchResult,
     SeasonSelector,
     ShowProgress,
@@ -66,7 +69,8 @@ MAX_ITEMS_PER_CALL = 20
 MAX_LIST_ITEMS_PER_CALL = 100
 
 SERVER_INSTRUCTIONS = """\
-Manage the user's Trakt account: watchlist, personal lists, watch history and progress.
+Manage the user's Trakt account: watchlist, personal lists, ratings, watch history
+and progress.
 
 - To add or remove something, first call `search` and use the `trakt_id` of the
   matching result. If several results could match (remakes, same title in
@@ -77,10 +81,9 @@ Manage the user's Trakt account: watchlist, personal lists, watch history and pr
 - "Continue watching" in players and apps is Trakt's paused playback
   (`get_playback`). A finished movie or episode can linger there after an old,
   aborted viewing; `remove_playback` clears it without touching the history.
-- To recommend something, learn the user's taste from `get_watched_titles` and combine
-  `get_recommendations` with your own ideas. Check your own ideas with
-  `check_watched`; never recommend a watched title as new. The user rarely rates
-  anything, so do not reason from Trakt ratings.
+- To recommend something, learn the user's taste from `get_ratings` and
+  `get_watched_titles` and combine `get_recommendations` with your own ideas. Check
+  your own ideas with `check_watched`; never recommend a watched title as new.
 - To refresh a list, find it with `get_lists` and change its items. Do not create a
   second list with the same name: other apps show lists by ID.
 - Answer the user in their own language; titles may be returned in English.
@@ -259,6 +262,39 @@ def register_tools(server: MCPServer, current: CurrentAccount) -> None:  # noqa:
         found = await account.service.recommendations(type, ignore_watchlisted=ignore_watchlisted)
         _, unwatched = _split_watched(found, seen)
         return SearchResult(results=unwatched[:limit])
+
+    @server.tool(title="Ratings", annotations=read_only)
+    @trakt_errors
+    async def get_ratings(
+        type: Annotated[MediaType | None, Field(description="Only movies or only shows.")] = None,
+        limit: Annotated[int, Field(ge=1, le=500)] = 100,
+        offset: Annotated[int, Field(ge=0)] = 0,
+    ) -> Ratings:
+        """The user's own ratings (1-10) of movies and whole shows."""
+        return await (await current_service()).ratings(type, limit, offset)
+
+    @server.tool(
+        title="Set ratings",
+        annotations=ToolAnnotations(
+            readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
+        ),
+    )
+    @trakt_errors
+    async def set_ratings(
+        items: Annotated[
+            list[RatingSelector], Field(min_length=1, max_length=MAX_LIST_ITEMS_PER_CALL)
+        ],
+    ) -> RatingChange:
+        """Rate movies or whole shows (by Trakt ID), replacing earlier ratings, or remove
+        ratings. Only use ratings the user gave."""
+        if len({(item.type, item.trakt_id) for item in items}) < len(items):
+            raise ToolError("Pass each movie or show only once.")
+        for item in items:
+            if item.rated_at and item.rating is None:
+                raise ToolError("rated_at does not apply when removing a rating.")
+            if item.rated_at and item.rated_at > datetime.now(UTC):
+                raise ToolError("rated_at lies in the future.")
+        return await (await current_service()).set_ratings(items)
 
     @server.tool(title="Personal lists", annotations=read_only)
     @trakt_errors
@@ -520,7 +556,7 @@ def _split_watched[T: (MediaRef, MediaItem)](
 def _summarise(arguments: dict[str, Any]) -> str:
     def plain(value: Any) -> Any:
         if isinstance(value, BaseModel):
-            return value.model_dump()
+            return value.model_dump(mode="json")
         if isinstance(value, list):
             return [plain(v) for v in value]
         if isinstance(value, datetime):
@@ -536,7 +572,7 @@ async def _describe(
     """Turn a Trakt error into a message the assistant can act on."""
     if isinstance(exc, TraktLimitError):
         if tool != "add_to_watchlist":
-            return "The Trakt account limit for lists is reached; nothing was changed."
+            return "The Trakt account limit is reached; nothing was changed."
         limit: Any = None
         try:
             limit = await (await current_service()).watchlist_limit()

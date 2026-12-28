@@ -9,6 +9,7 @@ defensively: unknown fields are ignored and missing optional fields become
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,10 @@ from trakt_mcp.models import (
     PlaybackProgress,
     PlaybackRemoval,
     Privacy,
+    RatingChange,
+    RatingEntry,
+    Ratings,
+    RatingSelector,
     SearchResult,
     SeasonProgress,
     ShowProgress,
@@ -166,6 +171,67 @@ class TraktService:
     async def _remove(self, path: str, items: list[MediaRef]) -> ListChange:
         data = await self._call("POST", f"{path}/remove", json=_media_body(items))
         return ListChange(changed=_count(data, "deleted"), not_found=_not_found(data))
+
+    # -- ratings ------------------------------------------------------------
+
+    async def ratings(self, media_type: MediaType | None, limit: int, offset: int) -> Ratings:
+        types: list[MediaType] = [media_type] if media_type else ["movie", "show"]
+        found = await asyncio.gather(*(self._ratings(media) for media in types))
+        entries = [entry for parsed, _ in found for entry in parsed]
+        # Imported ratings share timestamps; the ID keeps offsets stable between calls.
+        entries.sort(key=lambda e: (e.rated_at or "", e.type, e.trakt_id), reverse=True)
+        return Ratings(
+            items=entries[offset : offset + limit],
+            total=len(entries),
+            unreadable=sum(malformed for _, malformed in found),
+        )
+
+    async def _ratings(self, media: MediaType) -> tuple[list[RatingEntry], int]:
+        def parse(entry: dict[str, Any]) -> RatingEntry:
+            return RatingEntry(
+                **_summary(media, entry[media]).model_dump(),
+                rating=entry["rating"],
+                rated_at=entry.get("rated_at"),
+            )
+
+        # Trakt does not document paging headers here, so the pages themselves have to
+        # show the end: an empty one, or the same one again if ``page`` is ignored.
+        raw: list[Any] = []
+        previous: list[Any] = []
+        for number in itertools.count(1):
+            items = (await self._page(f"/sync/ratings/{_PLURAL[media]}", number)).items
+            if not items or items == previous:
+                break
+            raw += items
+            previous = items
+        parsed, _ = _parse_valid(raw, parse)
+        return list({entry.trakt_id: entry for entry in parsed}.values()), len(raw) - len(parsed)
+
+    async def set_ratings(self, items: list[RatingSelector]) -> RatingChange:
+        """Save the ratings, then remove the ones that are ``None``.
+
+        If only the removal fails, the outcome so far is returned instead of an error
+        that would hide what was already saved.
+        """
+        rated = [item for item in items if item.rating is not None]
+        unrated: list[MediaRef] = [item for item in items if item.rating is None]
+        result = RatingChange(saved=0, removed=0, not_found=[])
+        if rated:
+            data = await self._call("POST", "/sync/ratings", json=_ratings_body(rated))
+            result.saved, result.not_found = _count(data, "added"), _not_found(data)
+        if unrated:
+            try:
+                removal = await self._remove("/sync/ratings", unrated)
+            except TraktError as exc:
+                if not rated:
+                    raise
+                result.unconfirmed = unrated
+                if isinstance(exc, TraktRateLimitError):
+                    result.retry_after_seconds = exc.retry_after
+            else:
+                result.removed = removal.changed
+                result.not_found += removal.not_found
+        return result
 
     # -- progress & stats ---------------------------------------------------
 
@@ -544,6 +610,16 @@ def _media_body(items: list[MediaRef]) -> dict[str, list[dict[str, Any]]]:
         if (item.type, item.trakt_id) not in seen:
             seen.add((item.type, item.trakt_id))
             body[_PLURAL[item.type]].append({"ids": {"trakt": item.trakt_id}})
+    return body
+
+
+def _ratings_body(items: list[RatingSelector]) -> dict[str, list[dict[str, Any]]]:
+    body: dict[str, list[dict[str, Any]]] = {"movies": [], "shows": []}
+    for item in items:
+        entry: dict[str, Any] = {"ids": {"trakt": item.trakt_id}, "rating": item.rating}
+        if item.rated_at:
+            entry["rated_at"] = trakt_datetime(item.rated_at)
+        body[_PLURAL[item.type]].append(entry)
     return body
 
 

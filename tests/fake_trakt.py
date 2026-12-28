@@ -13,7 +13,7 @@ import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -138,6 +138,10 @@ class FakeTrakt:
     # list_id -> list, with its (type, trakt_id) entries under "items"
     lists: dict[int, dict[str, Any]] = field(default_factory=dict)
     list_limit: int = 100
+    # Entries as /sync/ratings returns them
+    ratings: list[dict[str, Any]] = field(default_factory=list)
+    ratings_paging: Literal["headers", "no headers", "ignored"] = "headers"
+    fail_rating_removal_with: int | None = None
     fail_token_with: int | None = None  # status for every /oauth/token request
     requests: list[httpx.Request] = field(default_factory=list)
     # device_code -> [user_code, status] with status pending|approved|denied|used
@@ -314,6 +318,8 @@ class FakeTrakt:
             return _page(items, query)
         if method == "POST" and path in ("/sync/watchlist", "/sync/watchlist/remove"):
             return self._change_watchlist(json.loads(request.content), path.endswith("remove"))
+        if path.startswith("/sync/ratings"):
+            return self._ratings(request, path.removeprefix("/sync/ratings").strip("/"), query)
         if method == "GET" and path == "/shows/10":
             return httpx.Response(200, json=SHOWS[10])
         if method == "GET" and path == "/shows/10/progress/watched":
@@ -402,6 +408,46 @@ class FakeTrakt:
                 },
             )
         return httpx.Response(404)
+
+    def _ratings(
+        self, request: httpx.Request, rest: str, query: dict[str, list[str]]
+    ) -> httpx.Response:
+        if request.method == "GET":
+            entries = [r for r in self.ratings if f"{r['type']}s" == rest]
+            if self.ratings_paging == "ignored":
+                return httpx.Response(200, json=entries)
+            page = _page(entries, query)
+            if self.ratings_paging == "no headers":
+                return httpx.Response(200, content=page.content)
+            return page
+        remove = rest == "remove"
+        if remove and self.fail_rating_removal_with is not None:
+            return httpx.Response(self.fail_rating_removal_with, headers={"Retry-After": "7"})
+        counts = {"movies": 0, "shows": 0, "seasons": 0, "episodes": 0}
+        not_found: dict[str, list[Any]] = {"movies": [], "shows": []}
+        body = json.loads(request.content)
+        for media, catalogue in (("movie", MOVIES), ("show", SHOWS)):
+            for sent in body.get(f"{media}s", []):
+                tid = sent["ids"]["trakt"]
+                if tid not in catalogue:
+                    not_found[f"{media}s"].append(sent)
+                    continue
+                old = [r for r in self.ratings if r.get(media) == catalogue[tid]]
+                counts[f"{media}s"] += len(old) if remove else 1
+                self.ratings = [r for r in self.ratings if r not in old]
+                if not remove:
+                    self.ratings.append(
+                        {
+                            "rated_at": sent.get("rated_at", "2026-11-08T20:00:00.000Z"),
+                            "rating": sent["rating"],
+                            "type": media,
+                            media: catalogue[tid],
+                        }
+                    )
+        return httpx.Response(
+            200 if remove else 201,
+            json={"deleted" if remove else "added": counts, "not_found": not_found},
+        )
 
     def _lists(
         self, request: httpx.Request, rest: str, query: dict[str, list[str]]

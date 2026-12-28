@@ -11,7 +11,7 @@
 </p>
 
 A lean, self-hosted [MCP](https://modelcontextprotocol.io) server that lets your AI
-assistant manage your [Trakt](https://trakt.tv) watchlist and answer questions about
+assistant manage your [Trakt](https://trakt.tv) watchlist and ratings and answer questions about
 your watch progress — from Claude on your phone, Claude Code, or any other MCP client.
 
 > "I just heard about *Severance* — put it on my watchlist."
@@ -36,6 +36,8 @@ set of focused tools keeps the assistant's context small and its tool choices re
 | `get_watched_titles` | Each movie or show you ever watched, once. |
 | `check_watched` | Which of the given titles you already watched. |
 | `get_recommendations` | Trakt's suggestions without anything you watched. |
+| `get_ratings` | Your ratings of movies and whole shows, with when you gave them. |
+| `set_ratings` | Rate movies and whole shows from 1 to 10, or remove ratings. |
 | `get_lists`, `get_list_items` | Your personal lists and what is on them. |
 | `create_list`, `update_list` | Make a list (private by default), rename it or change its privacy. |
 | `add_to_list`, `remove_from_list` | Change a list; adding can skip watched titles. |

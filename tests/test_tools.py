@@ -27,6 +27,8 @@ async def test_tool_list_is_lean_and_annotated(mcp: McpSession) -> None:
         "get_watched_titles",
         "check_watched",
         "get_recommendations",
+        "get_ratings",
+        "set_ratings",
         "get_lists",
         "get_list_items",
         "create_list",
