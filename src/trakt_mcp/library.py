@@ -35,7 +35,7 @@ class SyncState:
     activity: str
     full_at: int
     checked_at: int
-    # Plays Trakt counts but we cannot store (unknown shapes).
+    # Trakt's total minus the plays we could store: unknown shapes, or Trakt miscounting.
     unreadable: int
 
 
@@ -140,37 +140,37 @@ class Library:
         await self._save(SyncState(activity, full_at, now, unreadable))
 
     async def _fetch_all(self) -> int:
-        """Replace the copy; returns how many plays could not be read."""
+        """Replace the copy; returns Trakt's total minus the plays we could store."""
         for _ in range(MAX_FULL_ATTEMPTS):
             plays: dict[int, Play] = {}
-            result = await self._service.history_page(1)
-            total = result.total
-            plays.update((play.id, play) for play in result.items)
-            for page in range(2, result.page_count + 1):
+            first = await self._service.history_page(1)
+            plays.update((play.id, play) for play in first.items)
+            for page in range(2, first.page_count + 1):
                 await self._sleep(PAGE_PAUSE_SECONDS)
                 result = await self._service.history_page(page)
-                if result.total != total:
-                    break  # The history changed, which shifts plays between pages.
                 plays.update((play.id, play) for play in result.items)
-            else:
-                if total and not plays:
-                    raise TraktError("Trakt returned a response in an unexpected format.")
-                await self._store.replace_plays(self._subject, list(plays.values()))
-                logger.info("Fetched the whole history: %d plays", len(plays))
-                return total - len(plays)
+            # A change in between shifts plays from page to page. Totals are only
+            # comparable between requests for the same page: the last one counts differently.
+            if first.page_count > 1 and await self._service.history_page(1) != first:
+                continue
+            if first.total and not plays:
+                raise TraktError("Trakt returned a response in an unexpected format.")
+            await self._store.replace_plays(self._subject, list(plays.values()))
+            logger.info("Fetched the whole history: %d plays", len(plays))
+            return first.total - len(plays)
         raise TraktError("The watch history kept changing while it was read. Try again later.")
 
     async def _fetch_recent(self, unreadable: int) -> bool:
         """Add the newest plays; False if the totals show that this was not enough."""
+        first = result = await self._service.history_page(1)
         page = 1
-        while True:
-            result = await self._service.history_page(page)
-            added = await self._store.add_plays(self._subject, result.items)
-            if added < len(result.items) or page >= result.page_count:
+        while await self._store.add_plays(self._subject, result.items) == len(result.items):
+            if page >= first.page_count:
                 break
             page += 1
             await self._sleep(PAGE_PAUSE_SECONDS)
-        return await self._store.count_plays(self._subject) + unreadable == result.total
+            result = await self._service.history_page(page)
+        return await self._store.count_plays(self._subject) + unreadable == first.total
 
     async def _state(self) -> SyncState | None:
         raw = await self._store.get_setting(self._setting)

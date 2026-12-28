@@ -66,12 +66,15 @@ def _played_at(item: dict[str, Any]) -> str:
 
 def _page(items: list[Any], query: dict[str, list[str]]) -> httpx.Response:
     page, limit = int(query.get("page", ["1"])[0]), int(query.get("limit", ["10"])[0])
+    pages = -(-len(items) // limit)
+    # Seen on the real API: only the last page counts exactly, the others can be off by one.
+    count = len(items) - (page < pages)
     return httpx.Response(
         200,
         json=items[(page - 1) * limit : page * limit],
         headers={
-            "X-Pagination-Page-Count": str(-(-len(items) // limit)),
-            "X-Pagination-Item-Count": str(len(items)),
+            "X-Pagination-Page-Count": str(pages),
+            "X-Pagination-Item-Count": str(count),
         },
     )
 
